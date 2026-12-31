@@ -12,6 +12,9 @@ response in the mirror, and Wi-Fi is unavailable.
 
 [Build instructions](zijin/BUILD.md) · [Tested kernel config](zijin/v463.config) · [Sources and licensing](zijin/SOURCES.md)
 
+Tested toolchain: Android Clang `r547379` (build `13174946`, Clang/LLD 20.0.0)
+on Linux x86-64, targeting ARM64. The build guide pins the AOSP revision and includes checksums.
+
 > **Unofficial and experimental. Not for daily use.** This repository contains
 > source code, not a flashable release. SELinux was permissive during testing.
 > Do not use this build with sensitive data.
@@ -55,6 +58,11 @@ Before ADB was usable, the kernel recorded boot checkpoints, heartbeats and
 fault markers in an [80 KiB reserved RAM mailbox](init/zijin_diag.c).
 Some records can survive a warm reset, but may be stale. This is separate
 from `zijin_klog` and is not persistent storage across power loss.
+
+After returning to the 5.4.292 diagnostic kernel via fastboot, repeated reads
+of all 80 KiB matched. The restart record passed its checksum, but the legacy
+slot header was invalid. The last boot's cookie was not captured before
+reboot, so the record cannot be tied to a specific v463 boot.
 
 The [v445 restart diagnostics](drivers/spmi/zijin-restart.h) are still in v463.
 In `/sys/kernel/debug/zijin_reboot`, `v=445` identifies that interface, not
