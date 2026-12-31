@@ -1,0 +1,2 @@
+# Leave the physical UDC available for Android's configfs gadget.
+# CONFIG_USB_ZERO is not set
