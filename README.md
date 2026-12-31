@@ -9,10 +9,21 @@ Android 16 boots on a Xiaomi Civi 1S (SM7325 / Yupik) running this experimental
 K9E display stays black**. I would appreciate a second pair of eyes on the
 [DSI handoff and panel initialization](zijin/DISPLAY.md).
 
-I tested this independent, AI-assisted port on my own phone. It is based on
-Android Common Kernel `android16-6.12`. The Miku UI / Diva-Room 5.4 kernel
-and device configuration were [references](zijin/SOURCES.md). This project
-is not a direct fork of either repository or an official Miku UI or Xiaomi release.
+## Project origins
+
+I started by customizing Miku UI's Linux 5.4.292 kernel for the Civi 1S.
+My original goals were to replace the bundled KernelSU with SukiSU and
+meet the kernel requirements for DroidSpaces. **DroidSpaces support has
+not been verified on v463.**
+
+The project later grew into a port of Android Common Kernel `android16-6.12`
+to the same phone running Miku UI. I built on the device support provided by
+Miku UI and Diva-Room and adapted parts of the 5.4 kernel, including Qualcomm's
+secure buffer driver. See [source credits and porting details](zijin/SOURCES.md).
+
+This is a personal, AI-assisted project tested on my own phone. It is not
+affiliated with Miku UI or Xiaomi. This repository is not a direct Git fork
+of either the Miku UI kernel or its device configuration repository.
 
 ## What was observed on v463
 
@@ -38,9 +49,11 @@ here. The compiled kernel `Image` is not a flashable Android boot image.
   <img src="zijin/screenshots/android.png" width="28%" alt="Android 16 and Miku UI version screen showing v463 build 28 and unknown baseband">
 </p>
 
-The device clock was not synchronized. The displayed dates are not a test
-timeline. “OFFICIAL” describes the installed ROM, **not** this kernel.
-The screenshots show Android rendering in a USB window, not light from the panel.
+From left to right: the launcher, SukiSU Nova and the Android version screen.
+These USB captures show Android rendering the interface. **They do not show
+that the physical panel lit up.** The phone's clock was not synchronized, so
+the dates do not indicate when the tests ran. `OFFICIAL` refers to the
+installed ROM, not this experimental kernel.
 
 ## How to help
 
@@ -49,8 +62,8 @@ On a working 5.4 boot, does the driver preserve the bootloader's panel state
 or fully reset and initialize the panel? Which code path or timing value
 would distinguish a handoff problem from a DSI host timing mismatch?
 A pointer to the relevant code or a brief review would help. No flashing is
-needed. Please redact identifiers and do not
-post private partition data, credentials or full device dumps.
+needed. Please redact device identifiers before sharing logs. Do not post
+private partition data, credentials or full device dumps.
 
 See [build notes](zijin/BUILD.md) and [sources, changes and licensing](zijin/SOURCES.md).
 Thanks to Linux and Android Common Kernel contributors, Miku UI and Diva-Room

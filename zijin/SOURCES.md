@@ -8,12 +8,18 @@
   modified v337 import. The ACK Makefile, original README, license tree and
   many other objects match that revision, but this is not a continuous upstream
   Git history. The [ACK contribution notes](ACK-README.md) are preserved.
-- **Miku UI / Diva-Room** — thank you for the ROM, device support and the
+- **Miku UI / Diva-Room** — this project began as a customization of the
   [5.4.292 modina kernel](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/tree/8096b7f67029e88ebab416cbd882416090c475bc)
-  used as a reference for the device port. The
+  for the Civi 1S, initially to replace KernelSU with SukiSU and meet the
+  kernel requirements for DroidSpaces. The 6.12 port builds on that device
+  support. For example, the [Qualcomm secure buffer driver](../drivers/soc/qcom/secure_buffer.c)
+  and its [`QCOM_SECURE_BUFFER` configuration](../drivers/soc/qcom/Kconfig)
+  were ported from the 5.4 tree. The driver was adapted for the 6.12 SCM
+  interface and a different initialization order. The
   [zijin device configuration](https://github.com/Diva-Room/Miku_device_xiaomi_zijin/tree/9792a5e25e4cd2aabfe0d968521f9728922c7895)
   describes the Android board and dependencies; it is not a complete set of
   kernel drivers. This is not a direct Git fork of either repository.
+  Thanks to both teams for the ROM, kernel and device support.
   [Miku UI project wiki](https://github.com/Miku-UI/manifesto/wiki).
 - **SukiSU / KernelSU** — the local import records SukiSU builtin `ff3502b1`
   (abbreviated importer reference, not independently mapped to a full upstream

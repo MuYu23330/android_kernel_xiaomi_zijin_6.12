@@ -8,9 +8,19 @@
 通过 USB 投屏，我可以在电脑上操作手机桌面，但**手机的 K9E 实体屏仍然全黑**。
 如果你熟悉高通显示驱动，想请你帮忙看看 [DSI 启动交接与面板初始化](zijin/DISPLAY.md)。
 
-这是我在 AI 辅助下进行的个人移植项目，基于 Android Common Kernel `android16-6.12`。
-移植时参考了 Miku UI / Diva-Room 的 5.4 内核和设备配置，并非直接从这两个仓库 fork 而来。
-这不是 Miku UI 或小米的官方版本。详见[源码来源说明（英文）](zijin/SOURCES.md)。
+## 项目起源
+
+最初，我在小米 Civi 1S 上定制 Miku UI 的 Linux 5.4.292 内核，
+希望把原有的 KernelSU 换成 SukiSU，并满足 DroidSpaces 的内核运行要求。
+**目前尚未验证 DroidSpaces 能否在 v463 上正常运行。**
+
+后来，我开始把 Android Common Kernel `android16-6.12` 移植到这台运行 Miku UI 的手机上。
+这项工作沿用了 Miku UI 和 Diva-Room 团队已有的设备适配成果，
+并从 5.4 内核移植了部分代码，包括高通安全缓冲区驱动。
+详见[源码来源与移植说明（英文）](zijin/SOURCES.md)。
+
+这是我的个人项目，由我在 AI 辅助下开发并在自己的手机上测试，与 Miku UI 团队或小米没有隶属关系。
+本仓库并非直接从 Miku UI 的内核仓库或设备配置仓库 fork 而来。
 
 ## v463 实机测试结果
 
@@ -24,7 +34,7 @@
 | 安全状态 | SukiSU Nova 显示 `Working`，SELinux 处于 **Permissive（宽容）模式**。请勿用此版本处理敏感数据。 |
 
 以上结果来自**原始实测版本** `6.12.52-4k-v463-timing-r1+ #28`。
-为方便公开审阅，本仓库的源码快照经过整理，已通过编译，但未单独刷机验证。
+为方便公开审阅，[本仓库的源码快照（英文说明）](zijin/SOURCES.md)经过整理，已通过编译，但未单独刷机验证。
 本仓库不提供启动镜像、固件、分区备份或 ROM。编译得到的内核 `Image` 不能直接当作手机启动镜像刷入。
 
 ## USB 投屏截图
