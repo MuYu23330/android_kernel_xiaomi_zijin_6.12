@@ -20,7 +20,7 @@
 | --- | --- |
 | Android 与投屏 | Miku UI Blooming_A2（Android 16）启动完成。通过 scrcpy，可以从电脑端操作桌面。 |
 | USB 与 ADB | 可使用 root shell。短测期间 55 次 ADB 检查均成功，手机没有重启。长期稳定性尚未验证。 |
-| 重启与恢复 | 刷入 v463 前，**从 v462** 执行 `adb reboot bootloader` 成功进入 fastboot。尚未在 v463 上复测进入 bootloader 和关机，也未验证无人值守故障恢复。 |
+| 重启与恢复 | 升级前，从 v462 执行 `adb reboot bootloader` 成功进入 fastboot。机主随后确认**从 v463** 也实测成功一次。重复成功率、关机和无人值守故障恢复仍未验证。 |
 | 日志 | 已读到 Android 的 `logcat -b system` 和自定义内核日志镜像 `zijin_klog`。目前不能依赖标准 `dmesg` 或 `/dev/kmsg` 获取启动日志。 |
 | 实体显示 | Android 启动完成并处于唤醒状态时，K9E 屏幕仍然全黑。 |
 | 触摸屏 | 直接触摸手机屏幕，电脑上的投屏画面没有可见响应。尚未确认内核是否收到了触摸事件。 |
@@ -44,6 +44,15 @@
 [只读内存日志镜像](kernel/printk/zijin_log.c)，保留最早的 8192 条记录，
 之后滚动保留最近 4096 条，每条最多 255 字节。v463 的一次采样中，序号 1–2939 连续，
 `dropped=0`，但仍有 11 条被截断（标记为 `+`）。它不是完整的启动日志，重启后也不会保留。
+
+早期 ADB 还不可用时，内核把启动检查点、心跳和故障标记写入一块
+[80 KiB 的预留内存“邮箱”](init/zijin_diag.c)。部分记录可以跨热重启保留，也可能是旧数据。
+它与 `zijin_klog` 相互独立，不能当作断电后仍能保存数据的持久存储。
+
+v463 仍沿用 [v445 的重启诊断接口](drivers/spmi/zijin-restart.h)。
+`/sys/kernel/debug/zijin_reboot` 中的 `v=445` 是接口标记，不是当前内核版本。
+先核对 `prior` 是否与上次启动的 `cookie` 一致，再解读 `target` 和 `verify_rc`。
+仅凭这些字段不能确认手机确实进入了 fastboot。
 
 ### DroidSpaces 还缺什么
 

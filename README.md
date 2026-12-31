@@ -22,7 +22,7 @@ response in the mirror, and Wi-Fi is unavailable.
 | --- | --- |
 | Android and mirroring | Miku UI Blooming_A2 (Android 16) finished booting. I could control the launcher from a PC using scrcpy. |
 | USB and ADB | A root shell was available. All 55 ADB checks during a short test reached the same boot. Long-term stability is unverified. |
-| Reboot and recovery | `adb reboot bootloader` worked **from v462** before installing v463. Bootloader entry and power-off from v463 have not been retested. Unattended recovery is unverified. |
+| Reboot and recovery | `adb reboot bootloader` reached fastboot from v462 before the upgrade. The phone owner also confirmed one successful test **from v463**. Repeatability, power-off and unattended recovery remain unverified. |
 | Logs | I could read Android's `logcat -b system` and the custom `zijin_klog` mirror. Standard `dmesg` and `/dev/kmsg` are not reliable sources of boot logs here. |
 | Physical display | The K9E panel stayed black even after Android finished booting and reported that it was awake. |
 | Touchscreen | Touching the phone's screen produced no visible response in the mirrored UI. I haven't confirmed whether the kernel received touch events. |
@@ -50,6 +50,17 @@ It keeps the first 8,192 records and a rolling tail of 4,096. Each record
 holds at most 255 bytes. One v463 sample had consecutive IDs 1–2939 and
 `dropped=0`, yet 11 records were truncated (marked `+`). This is not a
 complete boot log, and it does not survive a reboot.
+
+Before ADB was usable, the kernel recorded boot checkpoints, heartbeats and
+fault markers in an [80 KiB reserved RAM mailbox](init/zijin_diag.c).
+Some records can survive a warm reset, but may be stale. This is separate
+from `zijin_klog` and is not persistent storage across power loss.
+
+The [v445 restart diagnostics](drivers/spmi/zijin-restart.h) are still in v463.
+In `/sys/kernel/debug/zijin_reboot`, `v=445` identifies that interface, not
+the running kernel. Match `prior` to the previous boot's `cookie` before
+interpreting `target` and `verify_rc`. These fields alone cannot confirm
+that the phone entered fastboot.
 
 ### What's missing for DroidSpaces
 
