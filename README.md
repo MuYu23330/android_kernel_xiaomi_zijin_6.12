@@ -1,5 +1,7 @@
 # Xiaomi Civi 1S (zijin) · Linux 6.12 bring-up
 
+**English** · [简体中文](README.zh-CN.md)
+
 **Unofficial · Experimental · Source for review, not a daily driver**
 
 Android 16 boots on a Xiaomi Civi 1S (SM7325 / Yupik) running this experimental
@@ -7,9 +9,10 @@ Android 16 boots on a Xiaomi Civi 1S (SM7325 / Yupik) running this experimental
 K9E display stays black**. I would appreciate a second pair of eyes on the
 [DSI handoff and panel initialization](zijin/DISPLAY.md).
 
-This is an independent, AI-assisted port tested on real hardware by the device
-owner. It is not a Miku UI release, an official Xiaomi kernel, or a request
-for upstream maintainers to support this configuration.
+I tested this independent, AI-assisted port on my own phone. It is based on
+Android Common Kernel `android16-6.12`. The Miku UI / Diva-Room 5.4 kernel
+and device configuration were [references](zijin/SOURCES.md). This project
+is not a direct fork of either repository or an official Miku UI or Xiaomi release.
 
 ## What was observed on v463
 
@@ -23,9 +26,9 @@ for upstream maintainers to support this configuration.
 | Security | SukiSU Nova reported Working; SELinux was **permissive**. Do not use this build with sensitive data. |
 
 These results refer to the **original test build**, `6.12.52-4k-v463-timing-r1+ #28`.
-The [review snapshot](zijin/SOURCES.md) is cleaned up for publication and has
-not itself been boot-tested. No boot image, firmware, partition dump or ROM
-is distributed here. A compiled kernel alone is not a flashable phone image.
+The [review snapshot](zijin/SOURCES.md) builds successfully but has not itself
+been boot-tested. No boot image, firmware, partition dump or ROM is distributed
+here. The compiled kernel `Image` is not a flashable Android boot image.
 
 ## USB mirror captures
 
@@ -42,15 +45,13 @@ The screenshots show Android rendering in a USB window, not light from the panel
 ## How to help
 
 The most useful starting point is [the K9E investigation](zijin/DISPLAY.md).
-Which observation on a working 5.4 boot would distinguish a splash handoff
-problem from a host timing mismatch? A source pointer or a small review is
-useful; no device flashing is requested. Please redact identifiers and do not
+On a working 5.4 boot, does the driver preserve the bootloader's panel state
+or fully reset and initialize the panel? Which code path or timing value
+would distinguish a handoff problem from a DSI host timing mismatch?
+A pointer to the relevant code or a brief review would help. No flashing is
+needed. Please redact identifiers and do not
 post private partition data, credentials or full device dumps.
 
 See [build notes](zijin/BUILD.md) and [sources, changes and licensing](zijin/SOURCES.md).
 Thanks to Linux and Android Common Kernel contributors, Miku UI and Diva-Room
 maintainers, and the SukiSU, KernelSU and device driver developers.
-
-**中文简述：** 这是小米 Civi 1S 的非官方 6.12 实验移植。实测 Android 能启动，USB
-投屏可以操作桌面，实体屏仍然全黑。希望熟悉高通 DSI、K9E 面板或 5.4 显示交接的朋友帮忙看代码。
-本仓库不提供刷机包，请勿用于日常设备。
