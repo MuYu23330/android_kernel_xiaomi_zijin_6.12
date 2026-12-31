@@ -2,14 +2,12 @@
 
 [English](README.md) · **简体中文**
 
-我正在把 Android Common Kernel `android16-6.12` 移植到运行 Miku UI 的小米 Civi 1S
-（`zijin`，骁龙 778G+，SM7325 / Yupik）。目标是让这台原本使用 5.4 内核的手机
-在 6.12 上也能正常显示、操作、联网和通话。
+这是面向小米 Civi 1S（`zijin`，骁龙 778G+，SM7325 / Yupik）的实验性内核移植项目。
+项目沿用 Miku UI 和 Diva-Room 在 Linux 5.4 上的设备适配成果，
+将 Android Common Kernel `android16-6.12` 移植到运行 Miku UI 的这台手机上。
 
-**v463 已能启动 Android 16，通过 USB 投屏可以操作桌面。**
-但手机本身仍然黑屏，触摸和按键没有可见响应，Wi-Fi 也不可用。
-如果你熟悉其中任何一项，或者在相近机型上遇到过类似问题，欢迎分享经验。
-即使只指出一处值得对照的代码，也能帮我缩小排查范围。
+**v463 已能启动 Android 16，可通过 USB 使用 scrcpy 操作桌面。**
+手机实体屏仍然全黑，直接触摸手机或按下实体按键时投屏画面没有可见响应，Wi-Fi 也不可用。
 
 [编译说明（英文）](zijin/BUILD.md) · [实测内核配置](zijin/v463.config) · [源码来源与许可（英文）](zijin/SOURCES.md)
 
@@ -55,27 +53,29 @@
 [`CONFIG_IPC_NS` 的依赖条件](init/Kconfig)。这些是已确认的配置缺口，应用的兼容性检查
 具体卡在哪几项，还需要逐项核对。
 
-## 可以从哪里帮忙
+## 开发重点
 
-我会优先排查显示、实体输入和 Wi-Fi。其他方向可以并行开展，不用等屏幕点亮。
-下面是一些值得核对的线索，具体原因还需要实机验证。
+当前优先处理显示、实体输入和 Wi-Fi。下表列出后续排查方向，具体原因仍需验证。
 
-| 方向 | 值得先看的问题 |
+| 方向 | 下一步核查 |
 | --- | --- |
-| 显示 · K9E / DSI | 主机报告传输完成，但面板仍黑屏。正常亮屏的 5.4 驱动是沿用引导程序留下的面板状态，还是完整复位？见 [K9E 排查记录（英文）](zijin/DISPLAY.md)。 |
-| 触摸 · Synaptics S3908P | [GENI SPI 驱动](drivers/spi/spi-geni-qcom.c)的 SE13 旧版设备树路径在 DMA 前设有 `diagnostic_stop`。如何核实实际走到哪一步，以及[触摸驱动](drivers/input/touchscreen/synaptics_s3908p/)能否完成探测并上报事件？ |
-| 电源键与音量键 | 5.4 上的输入路径涉及 PMIC PON 和 [GPIO 按键](drivers/input/keyboard/gpio_keys.c)。如何检查中断和引脚配置，并区分内核没上报事件与 Android 没有响应？ |
-| Wi-Fi · WCN6750 | 已编入 `ath11k`，但没有网卡。如何核对 WPSS 固件启动情况，以及厂商设备树提供的内存区域与 [ath11k AHB 驱动](drivers/net/wireless/ath/ath11k/ahb.c)的要求是否一致？ |
-| 音频 | 当前配置未启用 `CONFIG_SND_SOC_QCOM`。有没有适合 SM7325 的[高通 ASoC](sound/soc/qcom/)声卡、编解码器和音频 DSP 适配实例可供对照？ |
-| 内核日志 | 如何在不影响早期启动的前提下恢复标准 `printk` 日志？也欢迎提供比对环形缓冲区和日志镜像、查找缺失记录的方法。 |
-| DroidSpaces | 已安装版本的哪些检查没有通过？欢迎提供适用于 6.12 的最小配置改动，以及核对厂商模块兼容性的方法。 |
+| 显示 · K9E / DSI | 对照能正常亮屏的 5.4 驱动，检查引导程序与内核的画面交接、面板复位顺序。主机报告传输完成，面板是否收到数据仍待确认。见 [K9E 排查记录（英文）](zijin/DISPLAY.md)。 |
+| 触摸 · Synaptics S3908P | 跟踪 [GENI SPI 驱动](drivers/spi/spi-geni-qcom.c)的 SE13 旧版设备树路径，确认是否走到 DMA 前的 `diagnostic_stop`，以及[触摸驱动](drivers/input/touchscreen/synaptics_s3908p/)是否注册并上报事件。 |
+| 电源键与音量键 | 对照 5.4 的 PMIC PON 和 [GPIO 按键](drivers/input/keyboard/gpio_keys.c)路径，分别检查中断、引脚配置、内核输入事件和 Android 端的响应。 |
+| Wi-Fi · WCN6750 | 已编入 `ath11k`。检查 WPSS 固件启动情况，对照厂商设备树的内存区域与 [ath11k AHB 驱动](drivers/net/wireless/ath/ath11k/ahb.c)的要求。 |
+| 音频 | 当前未启用 `CONFIG_SND_SOC_QCOM`。梳理 SM7325 上[高通 ASoC](sound/soc/qcom/)声卡、编解码器和音频 DSP 的依赖。 |
+| 内核日志 | 对比标准 `printk` 环形缓冲区和日志镜像，恢复标准日志时检查早期启动的稳定性。 |
+| DroidSpaces | 确认运行时未通过的检查项，以最小配置改动测试预编译厂商模块的兼容性。 |
 
-也欢迎提供基带、通话、USB 稳定性、重启与关机、振动和相机方面的建议或补丁。
-不需要拥有同款手机，也不用专门刷机。
+其他待处理项包括基带、通话、USB 稳定性、重启与关机、振动和相机。
 
-可以用中文或英文开 **Issue**，附上相关文件、参考提交，或告诉我下一步该采集哪段日志。
-如果已有改动，欢迎提交 **Pull Request**，尽量一次聚焦一个问题，说明改了什么、测过什么。
-没有真机也可以注明“未实测”。分享日志前请隐去设备标识，不要上传凭据、私有分区或完整设备转储。
+## 交流与联系
+
+**Issue** 和 **Pull Request** 均可使用中文或英文。简单的观察、相近机型的参考提交也值得讨论。
+提交补丁时请注明改动内容和实机测试情况。分享日志前请隐去设备标识，
+不要上传凭据、私有分区或完整设备转储。
+
+邮箱：<3566925816@qq.com>
 
 ## USB 投屏截图
 

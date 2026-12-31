@@ -2,16 +2,13 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-I'm porting Android Common Kernel `android16-6.12` to the Xiaomi Civi 1S
-(`zijin`, Snapdragon 778G+, SM7325 / Yupik) running Miku UI. The goal is to
-move this phone from Linux 5.4 to 6.12 while keeping the display, controls,
-networking and phone calls usable.
+An experimental port of Android Common Kernel `android16-6.12` to the Xiaomi
+Civi 1S (`zijin`, Snapdragon 778G+, SM7325 / Yupik) running Miku UI. It builds
+on the device support from Miku UI and Diva-Room's Linux 5.4 work.
 
-**v463 boots Android 16, and I can control the launcher over USB.**
-The phone's screen stays black, touching the screen or pressing buttons
-produces no visible response, and Wi-Fi is unavailable. If you've worked on
-any of these areas or seen a similar problem on another device, I'd love to
-hear from you. Even a pointer to a piece of code worth comparing would help.
+**v463 boots Android 16. The launcher is usable over USB with scrcpy.**
+The physical screen stays black, touch and button presses produce no visible
+response in the mirror, and Wi-Fi is unavailable.
 
 [Build instructions](zijin/BUILD.md) · [Tested kernel config](zijin/v463.config) · [Sources and licensing](zijin/SOURCES.md)
 
@@ -63,31 +60,33 @@ In v463, `CONFIG_PID_NS` is off. Both `CONFIG_SYSVIPC` and `CONFIG_POSIX_MQUEUE`
 are off too, so [the dependency for `CONFIG_IPC_NS`](init/Kconfig) is unmet.
 These are concrete gaps, not a complete diagnosis of the app's compatibility check.
 
-## Where you can help
+## Development priorities
 
-My priorities are the display, physical input and Wi-Fi. Work on other
-subsystems can proceed in parallel, even while the screen is black.
-These are starting points for investigation, not confirmed causes.
+The display, physical input and Wi-Fi are the current priorities. The notes
+below describe what to check next, not confirmed root causes.
 
-| Area | Questions worth investigating |
+| Area | Next checks |
 | --- | --- |
-| Display · K9E / DSI | The host reports completed transfers, but the panel stays black. Does the working 5.4 driver preserve the bootloader's panel state or perform a full reset? See the [K9E investigation](zijin/DISPLAY.md). |
-| Touch · Synaptics S3908P | The legacy SE13 device tree path in the [GENI SPI driver](drivers/spi/spi-geni-qcom.c) has a `diagnostic_stop` before DMA. How can we tell how far probe gets and whether the [touch driver](drivers/input/touchscreen/synaptics_s3908p/) registers and reports events? |
-| Power and volume buttons | The 5.4 input paths include PMIC PON and [GPIO keys](drivers/input/keyboard/gpio_keys.c). Which IRQ and pin control checks would distinguish missing kernel events from events Android ignores? |
-| Wi-Fi · WCN6750 | `ath11k` is built in, but no Wi-Fi interface appears. How can we verify WPSS firmware startup and compare the vendor device tree's memory regions with what the [ath11k AHB driver](drivers/net/wireless/ath/ath11k/ahb.c) expects? |
-| Audio | `CONFIG_SND_SOC_QCOM` is disabled. Is there a working [Qualcomm ASoC](sound/soc/qcom/) reference for the sound card, codecs and audio DSP on SM7325? |
-| Kernel logs | How can we restore standard `printk` logging without regressing early boot? A way to compare the ring and mirror for missing records would help. |
-| DroidSpaces | Which checks fail on the installed version? A minimal 6.12 config change and a way to check vendor module compatibility would be useful. |
+| Display · K9E / DSI | Compare bootloader handoff and panel reset order with the working 5.4 driver. Host transfers complete, but panel reception is unconfirmed. See the [K9E investigation](zijin/DISPLAY.md). |
+| Touch · Synaptics S3908P | Trace probe through the legacy SE13 path in the [GENI SPI driver](drivers/spi/spi-geni-qcom.c), which has a `diagnostic_stop` before DMA. Check whether the [touch driver](drivers/input/touchscreen/synaptics_s3908p/) registers and reports events. |
+| Power and volume buttons | Compare PMIC PON and [GPIO keys](drivers/input/keyboard/gpio_keys.c) with 5.4. Check IRQs, pin control and kernel input events separately from Android's response. |
+| Wi-Fi · WCN6750 | `ath11k` is built in. Check WPSS firmware startup and compare vendor device tree memory regions with the [ath11k AHB driver](drivers/net/wireless/ath/ath11k/ahb.c). |
+| Audio | `CONFIG_SND_SOC_QCOM` is off. Identify the [Qualcomm ASoC](sound/soc/qcom/) sound card, codec and audio DSP dependencies for SM7325. |
+| Kernel logs | Compare the standard `printk` ring with the mirror and check early boot stability as logging is restored. |
+| DroidSpaces | Identify failed runtime checks and test the smallest config change against prebuilt vendor modules. |
 
-Advice and patches for the modem, calls, USB reliability, reboot and
-power-off, vibration and camera are welcome too. You don't need to own
-this phone or flash anything to contribute.
+Other open areas include the modem, calls, USB reliability, reboot and
+power-off, vibration and camera.
 
-Feel free to open an **Issue** in English or Chinese with a file to look at,
-a reference commit or a suggestion for which logs I should collect next.
-For a **Pull Request**, please focus on one problem and describe the change
-and any testing. It's fine to say you haven't tested on hardware. Redact device
-identifiers from logs; don't post credentials, private partitions or full dumps.
+## Discussion and contact
+
+**Issues** and **Pull Requests** are welcome in English or Chinese. A short
+observation or a reference commit from a similar device is enough to start a
+discussion. For patches, note what changed and whether it was tested on hardware.
+Redact device identifiers from logs and omit credentials, private partitions
+and full dumps.
+
+Email: <3566925816@qq.com>
 
 ## USB mirror captures
 
