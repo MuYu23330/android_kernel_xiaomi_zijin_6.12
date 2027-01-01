@@ -1,5 +1,8 @@
 # K9E: Android renders, the physical panel stays black
 
+Historical comparison: these measurements are from **v462–v463**, not
+the current debug build. See the [current status](../README.md) for updates.
+
 **Question for reviewers:** on the working 5.4 path, does the first frame rely
 on preserving the bootloader's panel state, or does the driver perform a full
 reset and initialization? Which host-side timing value or trace would best

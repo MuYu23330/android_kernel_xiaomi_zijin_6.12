@@ -1,4 +1,6 @@
-# Sources and scope of the review snapshot
+# Source provenance and licensing
+
+[简体中文](SOURCES.zh-CN.md) · [Build](BUILD.md) · [Debug](DEBUG.md)
 
 ## What this is based on
 
@@ -8,7 +10,7 @@
   modified v337 import. The ACK Makefile, original README, license tree and
   many other objects match that revision, but this is not a continuous upstream
   Git history. The [ACK contribution notes](ACK-README.md) are preserved.
-- **Miku UI / Diva-Room** — this project began as a customization of the
+- **[Miku UI](https://github.com/Miku-UI/) / [Diva-Room](https://github.com/Diva-Room/)** — this project began as a customization of the
   [5.4.292 modina kernel](https://github.com/Diva-Room/Miku_kernel_xiaomi_modina/tree/8096b7f67029e88ebab416cbd882416090c475bc)
   for the Civi 1S, initially to replace KernelSU with SukiSU and meet the
   kernel requirements for DroidSpaces. The 6.12 port builds on that device
@@ -32,9 +34,9 @@
   notices remain in place. The [K70 6.18 port](https://github.com/Yawn719/k70-kernel-6.18)
   provided additional reading, not a hardware-equivalent baseline.
 
-## What changed for review
+## Publication history
 
-The original device build was made from local revision
+The historical v463 screenshots show a device build from local revision
 `64d77797f2d1ab91b81ec43ecd7c130889ab6a5f` (v463, 2027-01-01).
 This repository starts with a separate publication snapshot. Its commit IDs
 and embedded build metadata will differ from the screenshot. It does not
@@ -51,6 +53,20 @@ mirror private development history.
 - The project includes experimental diagnostics, device-specific workarounds
   and AI-assisted changes. The snapshot is intended for source review.
   Please report missing attribution with a file path and upstream reference.
+
+The v482 kernel continues that public snapshot. Its [full config](v482.config),
+[display overlay](zj_disp_overlay.dts), [collector](collect.py) and
+[offline tests](test_collect.py) are tracked. The kernel source does not
+include the installed Android system, vendor firmware, the SukiSU manager,
+proprietary camera libraries or a copy of the test phone's data. The
+[Blooming_A2 distribution](https://sourceforge.net/projects/divarelease/files/zijin_Blooming_A2/)
+is a separate project. Building `Image` does not recreate its boot ramdisk.
+
+For WLAN, the [ath11k driver](../drivers/net/wireless/ath/ath11k/) and
+[QRTR namespace](../net/qrtr/ns.c) are in this tree. The
+[MiCode](https://github.com/MiCode/vendor_qcom_opensource_wlan/tree/popsicle-w-oss)
+and [OnePlus](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8975/tree/oneplus/sm8975_c_17.0_oneplus_16/vendor/qcom/opensource/wlan)
+trees are reference material, not build dependencies or a claim of board compatibility.
 
 ## Licensing
 
