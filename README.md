@@ -33,7 +33,7 @@ These are observations from one phone across builds. Earlier hands-on tests are 
 | Audio, vibration & Bluetooth | `CONFIG_SND_SOC_QCOM` is enabled but no sound card was detected. Vibration is unavailable. Bluetooth HCI initialization failures were observed. |
 | Camera & fingerprint | The camera provider repeatedly crashes at `CSLQueryCameraPlatform+100`. Temporarily stopping it is not a fix. Fingerprint recognition is unverified. |
 | Cellular | An earlier Settings screen showed an unknown baseband. Calls and mobile data are unverified. |
-| SukiSU & DroidSpaces | SukiSU is built in. Nova `v3.0.0-r1` (35100) reported Working on v463. DroidSpaces is unsupported: `PID_NS`, `SYSVIPC` and `POSIX_MQUEUE` are off, leaving IPC namespace dependencies unmet. Vendor module compatibility still needs testing. |
+| SukiSU & DroidSpaces | SukiSU Nova `v3.0.0-r1` (`35100-6`) reports **Working** on v482. DroidSpaces is unsupported: `PID_NS`, `SYSVIPC` and `POSIX_MQUEUE` are off, leaving IPC namespace dependencies unmet. Vendor module compatibility still needs testing. |
 
 ## Debugging and feedback
 
@@ -43,15 +43,15 @@ Diagnostics include `dmesg`, `logcat`, the `zijin_klog` boot mirror, USB and dis
 
 Use [Issues](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/issues) for reproducible problems or [Discussions](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/discussions) for observations and relevant commits. For [pull requests](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/pulls), note what you tested. English and Chinese are both welcome. Contact: <3566925816@qq.com>.
 
-## Historical USB captures · v463
+## USB mirror · v482 debug #47
 
 <p>
   <img src="zijin/screenshots/launcher.png" width="29%" alt="Launcher over USB">
-  <img src="zijin/screenshots/sukisu.png" width="30%" alt="SukiSU Nova on v463">
+  <img src="zijin/screenshots/sukisu.png" width="29%" alt="SukiSU Nova reporting Working on v482, commit 7c554b3f">
   <img src="zijin/screenshots/android.png" width="28%" alt="Android 16 system information">
 </p>
 
-Left to right: launcher, SukiSU Nova and system information. These are not v482 captures or photos of the panel. The clock was unsynchronized. `OFFICIAL` refers to the installed ROM, not this kernel.
+Left to right: launcher, SukiSU Nova and Android version, captured over USB on v482. The manager shows [7c554b3f](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/commit/7c554b3f5eef31559581b2ba8dc8d916b94915d6); Settings shows `6.12.52-4k-v482-debug-r1+ #47`. These are not photos of the panel. The phone clock was unsynchronized. `OFFICIAL` refers to the ROM, not this kernel.
 
 ## Background
 

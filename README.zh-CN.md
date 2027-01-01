@@ -33,7 +33,7 @@
 | 音频、振动与蓝牙 | 已开启 `CONFIG_SND_SOC_QCOM`，但没检测到声卡。振动未恢复，蓝牙出现 HCI 初始化失败。 |
 | 相机与指纹 | 相机服务在 `CSLQueryCameraPlatform+100` 反复崩溃，临时停止服务不等于修复。指纹识别未验证。 |
 | 蜂窝网络 | 早期系统页显示基带未知；通话及移动数据未验证。 |
-| SukiSU 与 DroidSpaces | 内置 SukiSU。v463 上 Nova `v3.0.0-r1`（35100）显示 Working。DroidSpaces 暂不支持：`PID_NS`、`SYSVIPC`、`POSIX_MQUEUE` 关闭，IPC 命名空间依赖不满足；与厂商模块的兼容性仍需验证。 |
+| SukiSU 与 DroidSpaces | v482 上的 SukiSU Nova `v3.0.0-r1`（`35100-6`）显示 **Working**。DroidSpaces 暂不支持：`PID_NS`、`SYSVIPC`、`POSIX_MQUEUE` 关闭，IPC 命名空间依赖不满足；与厂商模块的兼容性仍需验证。 |
 
 ## 调试与反馈
 
@@ -43,15 +43,15 @@
 
 [Issues](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/issues) 适合记录可复现的问题，[Discussions](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/discussions) 可以交流观察或参考提交，[PR](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/pulls) 请注明测试范围。中英文均可。联系：<3566925816@qq.com>。
 
-## v463 历史投屏
+## v482 debug #47 实机投屏
 
 <p>
   <img src="zijin/screenshots/launcher.png" width="29%" alt="USB 投屏桌面">
-  <img src="zijin/screenshots/sukisu.png" width="30%" alt="v463 上的 SukiSU Nova">
+  <img src="zijin/screenshots/sukisu.png" width="29%" alt="v482 上的 SukiSU Nova 显示 Working，提交号 7c554b3f">
   <img src="zijin/screenshots/android.png" width="28%" alt="Android 16 系统信息">
 </p>
 
-左起为桌面、SukiSU Nova、系统信息。不是 v482 截图，也不是实体屏照片。当时设备时钟未同步，`OFFICIAL` 指已安装的 ROM，不指本内核。
+左起为 v482 的桌面、SukiSU Nova 和 Android 版本页。管理器显示源码提交 [7c554b3f](https://github.com/MuYu23330/android_kernel_xiaomi_zijin_6.12/commit/7c554b3f5eef31559581b2ba8dc8d916b94915d6)，系统页显示 `6.12.52-4k-v482-debug-r1+ #47`。三张图均为 USB 投屏，不是实体屏照片。手机时钟未同步，`OFFICIAL` 指已安装的 ROM，不指本内核。
 
 ## 项目背景
 

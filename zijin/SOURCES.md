@@ -36,11 +36,11 @@
 
 ## Publication history
 
-The historical v463 screenshots show a device build from local revision
-`64d77797f2d1ab91b81ec43ecd7c130889ab6a5f` (v463, 2027-01-01).
-This repository starts with a separate publication snapshot. Its commit IDs
-and embedded build metadata will differ from the screenshot. It does not
-mirror private development history.
+The original v463 snapshot on `old` was prepared from local revision
+`64d77797f2d1ab91b81ec43ecd7c130889ab6a5f` without private development history.
+The current screenshots show v482 built from public source commit
+`7c554b3f5eef31559581b2ba8dc8d916b94915d6`. Subsequent documentation and
+screenshot updates do not change that build.
 
 - Omitted 224 old source copies and a disused diagnostic font. Shortened
   a local path in an overlay comment. Supplied the effective kernel config,
