@@ -24,7 +24,8 @@ These are observations from one phone across builds. Earlier hands-on tests are 
 | --- | --- |
 | System, USB & ADB | Android 16 reaches boot completion. ADB has gone offline and USB has re-enumerated in the past. Short tests do not establish long-term stability. `adb reboot bootloader` has worked; unattended recovery and power-off are not guaranteed. |
 | Display | Brief artifacts have appeared after the logo, followed by black. Compare panel handoff, reset and first-frame timing with 5.4. [Historical K9E measurements](zijin/DISPLAY.md) |
-| Touch & buttons | Synaptics S3908P remains unavailable. SE13 initialization returned `-95` on v482. Short and long presses of power and both volume keys worked on v464. |
+| Hardware buttons | The power, volume up and volume down buttons all worked in hands-on testing on v482. |
+| Touchscreen | Synaptics S3908P remains unavailable. SE13 initialization returned `-95` on v482. |
 | Wi-Fi | No `wlan0` on WCN6750. Check QMI discovery, MSI interrupts and CE data paths before enabling normal probe. |
 | Battery & clock | Capacity reads failed; the displayed percentage is unreliable. RTC registration returned `-13` on v482. Clock drift is not fully explained. |
 | Audio, vibration & Bluetooth | `CONFIG_SND_SOC_QCOM` is enabled but no sound card was detected. Vibration is unavailable. Bluetooth HCI initialization failures were observed. |
