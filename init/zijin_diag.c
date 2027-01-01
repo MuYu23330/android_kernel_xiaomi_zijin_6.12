@@ -2689,6 +2689,7 @@ struct zjt_row {
 #define ZJT_TAIL 16
 struct zjt_state {
 	u64 notes, cmd, faults, same_page, in_range, during, s900, sd00;
+	u64 first_ns, last_ns, pre_cmd, pre_flush, post_pp;
 	u32 base, len;
 	struct zjt_row rows[ZJT_HEAD + ZJT_TAIL];
 };
@@ -2720,6 +2721,15 @@ void zj_tx_fault(u32 sid, u32 cb, u64 iova, u32 fsr, u32 fsynr)
 		return;
 	raw_spin_lock_irqsave(&zjf_lock, flags);
 	if (sid != 0x902) {
+		zjt.last_ns = ktime_get_ns();
+		if (!zjt.first_ns)
+			zjt.first_ns = zjt.last_ns;
+		if (!zjf_counts[ZJF_CMD_IN])
+			zjt.pre_cmd++;
+		if (!zjf_counts[ZJ_FLUSH])
+			zjt.pre_flush++;
+		if (zjf_counts[ZJ_PP_CB])
+			zjt.post_pp++;
 		if (sid == 0x900)
 			zjt.s900++;
 		else
@@ -2762,6 +2772,8 @@ static int zj_tx_faults_show(struct seq_file *s, void *unused)
 	seq_printf(s, "v=1 clock=mono_ns notes=%llu base=%#x len=%u sid900=%llu sidd00=%llu sid902=%llu same_page=%llu in_range=%llu during=%llu gap=%llu\n",
 		   p->notes, p->base, p->len, p->s900, p->sd00, p->faults,
 		   p->same_page, p->in_range, p->during, gap);
+	seq_printf(s, "scanout first_ns=%llu last_ns=%llu pre_cmd=%llu pre_flush=%llu post_pp=%llu\n",
+		   p->first_ns, p->last_ns, p->pre_cmd, p->pre_flush, p->post_pp);
 	seq_puts(s, "index ns iova note cmd sent irq done base len cb fsr fsynr\n");
 	for (i = 0; i < p->faults; i++) {
 		const struct zjt_row *r;
@@ -2822,6 +2834,13 @@ out:
 static DEFINE_RAW_SPINLOCK(zj_ctl_lock);
 static const void *zj_ctl_owner;
 static bool zj_ctl_failed;
+/* Kept separate from the fixed 27-word persistent record. */
+static struct {
+	u32 tick, seq, before, after, poll;
+	int rc;
+} zj_ctl_error;
+/* Subset of ctl.other, outside the fixed persistent layout. */
+static u32 zj_ctl_skip_empty;
 static struct {
 	u32 seq, max_pending, backlog, consumed, empty;
 	u32 success, timeout, other, poll_clear, poll_hit;
@@ -3051,6 +3070,12 @@ void zj_ctl_exit(unsigned int seq, unsigned int before, unsigned int after,
 		goto out;
 	}
 	zj_ctl.timeout += ret == -ETIMEDOUT;
+	if (ret == -EWOULDBLOCK && !before && !after && !poll)
+		zj_ctl_skip_empty++;
+	zj_ctl_error = (typeof(zj_ctl_error)) {
+		.tick = (u32)jiffies, .seq = seq, .before = before,
+		.after = after, .poll = poll, .rc = ret,
+	};
 	zj_ctl.other += ret != -ETIMEDOUT;
 	zj_ctl.fail_zero += !before;
 	zj_ctl.fail_one += before == 1;
@@ -3089,14 +3114,16 @@ struct zj_udc_attempt {
 static DEFINE_RAW_SPINLOCK(zju_lock);
 /* Preserve boot transitions even if Android repeatedly rebinds g1. */
 #define ZJ_USB_HEAD 64
-#define ZJ_USB_TAIL 32
+#define ZJ_USB_TAIL 160
 struct zj_usb_trace {
 	u64 total;
+	u32 in_ok, out_ok, valid;
 	u64 init_seen, init_limited, init_matched;
 	struct {
 		u32 tick;
 		const char *event;
 		s32 rc;
+		u32 in_ok, out_ok, valid;
 	} row[ZJ_USB_HEAD + ZJ_USB_TAIL];
 };
 static struct zj_usb_trace zj_usb_log;
@@ -3114,7 +3141,28 @@ static void zj_usb_record_locked(const char *event, int rc)
 	zj_usb_log.row[slot].tick = (u32)jiffies;
 	zj_usb_log.row[slot].event = event;
 	zj_usb_log.row[slot].rc = rc;
+	zj_usb_log.row[slot].in_ok = zj_usb_log.in_ok;
+	zj_usb_log.row[slot].out_ok = zj_usb_log.out_ok;
+	zj_usb_log.row[slot].valid = zj_usb_log.valid;
 }
+
+#include <linux/zijin_flight.h>
+/* Fixed state transitions only, in the same clock domain as USB completions. */
+void zj_flight_mark(enum zj_marker marker, int result)
+{
+	static const char * const names[ZJM_COUNT] = {
+		"power_key", "panel_on_start", "panel_on_end", "panel_off_start",
+		"panel_off_end", "touch_probe", "haptic_id", "charger_pd",
+	};
+	unsigned long flags;
+
+	if ((unsigned int)marker >= ZJM_COUNT)
+		return;
+	raw_spin_lock_irqsave(&zju_lock, flags);
+	zj_usb_record_locked(names[marker], result);
+	raw_spin_unlock_irqrestore(&zju_lock, flags);
+}
+EXPORT_SYMBOL_GPL(zj_flight_mark);
 
 /* For ep_* rows the value is the DWC3 physical endpoint, not an errno. */
 void zj_ep_event(enum zj_ep_step step, unsigned int ep)
@@ -3221,7 +3269,7 @@ static int zj_usb_trace_show(struct seq_file *s, void *unused)
 	now = (u32)jiffies;
 	*snap = zj_usb_log;
 	raw_spin_unlock_irqrestore(&zju_lock, flags);
-	seq_printf(s, "v=2 hz=%d origin=%u now=%u total=%llu head=%d tail=%d init_seen=%llu init_limited=%llu init_matched=%llu\n",
+	seq_printf(s, "v=3 hz=%d origin=%u now=%u total=%llu head=%d tail=%d init_seen=%llu init_limited=%llu init_matched=%llu\n",
 		   HZ, (u32)INITIAL_JIFFIES, now, snap->total, ZJ_USB_HEAD, ZJ_USB_TAIL,
 		   snap->init_seen, snap->init_limited, snap->init_matched);
 	for (seq = 0; seq < snap->total; seq++) {
@@ -3230,8 +3278,10 @@ static int zj_usb_trace_show(struct seq_file *s, void *unused)
 		if (seq == ZJ_USB_HEAD && snap->total > ARRAY_SIZE(snap->row))
 			seq = snap->total - ZJ_USB_TAIL;
 		slot = zj_usb_slot(seq);
-		seq_printf(s, "%llu %u %s %d\n", seq, snap->row[slot].tick,
-			   snap->row[slot].event, snap->row[slot].rc);
+		seq_printf(s, "%llu %u %s %d valid=%u in_ok=%u out_ok=%u\n",
+			   seq, snap->row[slot].tick, snap->row[slot].event,
+			   snap->row[slot].rc, snap->row[slot].valid,
+			   snap->row[slot].in_ok, snap->row[slot].out_ok);
 	}
 	kfree(snap);
 	return 0;
@@ -3411,6 +3461,13 @@ void zj_link_event(enum zj_link_step step, int value)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&zju_lock, flags);
+	/* The legacy link census records the first writer only. Keep subsequent
+	 * configfs requests in order relative to hardware reset and unbind.
+	 * Classify the caller, never export a process name or PID.
+	 */
+	if (step == ZJL_UDC_NONE || step == ZJL_UDC_ENTER)
+		zj_usb_record_locked(step == ZJL_UDC_NONE ? "udc_none" : "udc_bind",
+				     value == 1);
 	zj_link_locked(step, value);
 	raw_spin_unlock_irqrestore(&zju_lock, flags);
 }
@@ -4881,6 +4938,235 @@ static struct {
 	s32 last_status, last_error;
 } zj_ffs[ZJF_COUNT];
 
+/* Keep the last event of each active second, including the last one before
+ * a gap. No timer, wakeup, register reads or ADB payload inspection.
+ */
+struct zj_flow_row {
+	u32 start, last, irq, setup, reset, step;
+	s32 status;
+	u32 queued[2], done[2], failed[2];
+};
+
+static struct {
+	u32 next, used;
+	struct zj_flow_row row[128];
+} zj_flow;
+
+static void zj_flow_locked(enum zj_ffs_step step, int status)
+{
+	u32 now = zj_ffs[step].last;
+	u32 n = ARRAY_SIZE(zj_flow.row);
+	struct zj_flow_row *r = &zj_flow.row[(zj_flow.next + n - 1) % n];
+	int i;
+
+	if (!zj_flow.used || now - r->start >= HZ ||
+	    step <= ZJF_RESUME || r->step <= ZJF_RESUME ||
+	    !!status != !!r->status) {
+		r = &zj_flow.row[zj_flow.next];
+		zj_flow.next = (zj_flow.next + 1) % n;
+		zj_flow.used = min(zj_flow.used + 1, n);
+		r->start = now;
+	}
+	r->last = now;
+	r->step = step;
+	r->status = status;
+	r->irq = zjb.count[ZJB_IRQ];
+	r->setup = zjb.count[ZJB_SETUP];
+	r->reset = zjb.count[ZJB_RESET];
+	for (i = 0; i < 2; i++) {
+		r->queued[i] = zj_ffs[ZJF_QUEUE_IN + i].count - zj_ffs[ZJF_QUEUE_IN + i].errors;
+		r->done[i] = zj_ffs[ZJF_DONE_IN + i].count;
+		r->failed[i] = zj_ffs[ZJF_DONE_IN + i].errors;
+	}
+}
+
+static int zj_flow_show(struct seq_file *s, void *unused)
+{
+	typeof(zj_flow) *snap;
+	unsigned long flags;
+	u32 i, n = ARRAY_SIZE(zj_flow.row);
+
+	snap = kmalloc(sizeof(*snap), GFP_KERNEL);
+	if (!snap)
+		return -ENOMEM;
+	raw_spin_lock_irqsave(&zju_lock, flags);
+	*snap = zj_flow;
+	raw_spin_unlock_irqrestore(&zju_lock, flags);
+	seq_printf(s, "v=1 hz=%d origin=%u rows=%u order=in,out\n",
+		   HZ, (u32)INITIAL_JIFFIES, snap->used);
+	for (i = 0; i < snap->used; i++) {
+		struct zj_flow_row *r = &snap->row[(snap->next + n - snap->used + i) % n];
+
+		seq_printf(s, "%u %u step=%u rc=%d irq=%u setup=%u reset=%u q=%u,%u done=%u,%u err=%u,%u\n",
+			   r->start, r->last, r->step, r->status, r->irq, r->setup, r->reset,
+			   r->queued[0], r->queued[1], r->done[0], r->done[1],
+			   r->failed[0], r->failed[1]);
+	}
+	kfree(snap);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(zj_flow);
+
+/* Preserve pre-recovery counters even after the ordinary flow ring wraps.
+ * FFS OUT reads are normally preposted; only queued IN data can arm a gap.
+ * No polling timer or unsolicited USB reset. A gap is not proof of a fault.
+ */
+struct zj_gap {
+	u32 start, end, pending, irq, setup, reset, irq_delta, setup_delta, reset_delta;
+	int step, status;
+};
+static struct zj_gap zj_gaps[16];
+static u32 zj_gap_head, zj_gap_used;
+
+static void zj_gap_locked(enum zj_ffs_step step, int status, u32 now)
+{
+	const struct zj_flow_row *prev;
+	struct zj_gap *g;
+	u32 pending;
+
+	if (!zj_flow.used)
+		return;
+	prev = &zj_flow.row[(zj_flow.next + ARRAY_SIZE(zj_flow.row) - 1) %
+			    ARRAY_SIZE(zj_flow.row)];
+	pending = prev->queued[0] - prev->done[0];
+	/* A completion can precede the corresponding queue accounting. */
+	if (!pending || pending > INT_MAX || now - prev->last < 2 * HZ)
+		return;
+	g = &zj_gaps[zj_gap_head];
+	*g = (struct zj_gap) {
+		.start = prev->last, .end = now, .pending = pending,
+		.irq = prev->irq, .setup = prev->setup, .reset = prev->reset,
+		.irq_delta = zjb.count[ZJB_IRQ] - prev->irq,
+		.setup_delta = zjb.count[ZJB_SETUP] - prev->setup,
+		.reset_delta = zjb.count[ZJB_RESET] - prev->reset,
+		.step = step, .status = status,
+	};
+	zj_gap_head = (zj_gap_head + 1) % ARRAY_SIZE(zj_gaps);
+	zj_gap_used = min_t(u32, zj_gap_used + 1, ARRAY_SIZE(zj_gaps));
+}
+
+static int zj_gaps_show(struct seq_file *s, void *unused)
+{
+	struct zj_gap snapshot[ARRAY_SIZE(zj_gaps)];
+	unsigned long flags;
+	u32 i, head, used;
+
+	raw_spin_lock_irqsave(&zju_lock, flags);
+	memcpy(snapshot, zj_gaps, sizeof(snapshot));
+	head = zj_gap_head;
+	used = zj_gap_used;
+	raw_spin_unlock_irqrestore(&zju_lock, flags);
+	seq_printf(s, "v=1 hz=%d origin=%u rows=%u\n", HZ, (u32)INITIAL_JIFFIES, used);
+	for (i = 0; i < used; i++) {
+		struct zj_gap *g = &snapshot[(head + ARRAY_SIZE(snapshot) - used + i) %
+					     ARRAY_SIZE(snapshot)];
+
+		seq_printf(s, "start=%u end=%u ticks=%u pending_in=%u irq=%u setup=%u reset=%u deltas=%u,%u,%u next=%d rc=%d\n",
+			   g->start, g->end, g->end - g->start, g->pending,
+			   g->irq, g->setup, g->reset, g->irq_delta, g->setup_delta,
+			   g->reset_delta, g->step, g->status);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(zj_gaps);
+
+#include <linux/soc/qcom/zijin-wlan.h>
+#include <linux/of_platform.h>
+#include <linux/unaligned.h>
+#include <soc/qcom/cmd-db.h>
+
+/* Resolve the stock PIL proxy level against the actual ARC table. A matching
+ * corner is not evidence of an active vote: the fixed shim does not vote ARC.
+ */
+static int zj_proxy_corner(struct device_node *pil, const char *supply,
+			   const char *levels, const char *resource)
+{
+	struct device_node *rail, *parent;
+	const char *name;
+	const u8 *table;
+	size_t len, i;
+	u32 req[2], level, prev = 0;
+	int rc = -EINVAL;
+
+	if (!pil || of_property_count_u32_elems(pil, levels) != 2 ||
+	    of_property_read_u32_array(pil, levels, req, 2) || !req[0])
+		return -EINVAL;
+	rail = of_parse_phandle(pil, supply, 0);
+	if (!rail)
+		return -ENODEV;
+	parent = of_get_parent(rail);
+	if (!parent || !of_device_is_available(rail) || !of_device_is_available(parent) ||
+	    !of_device_is_compatible(parent, "qcom,rpmh-arc-regulator") ||
+	    of_property_read_string(parent, "qcom,resource-name", &name) ||
+	    strcmp(name, resource) || cmd_db_ready() ||
+	    cmd_db_read_slave_id(name) != CMD_DB_HW_ARC || !cmd_db_read_addr(name))
+		goto out;
+	table = cmd_db_read_aux_data(name, &len);
+	if (IS_ERR_OR_NULL(table) || !len || len > 32 || len % 2 ||
+	    get_unaligned_le16(table))
+		goto out;
+	rc = -ERANGE;
+	for (i = 1; i < len / 2; i++) {
+		level = get_unaligned_le16(table + 2 * i);
+		if (!level)
+			break;
+		if (level <= prev) {
+			rc = -EINVAL;
+			break;
+		}
+		if (level == req[0])
+			rc = i;
+		prev = level;
+	}
+out:
+	of_node_put(parent);
+	of_node_put(rail);
+	return rc;
+}
+
+static int zj_supplier_bound(const char *path)
+{
+	struct device_node *np = of_find_node_by_path(path);
+	struct platform_device *pdev;
+	int bound;
+
+	if (!np)
+		return -ENODEV;
+	pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!pdev)
+		return -ENXIO;
+	device_lock(&pdev->dev);
+	bound = device_is_bound(&pdev->dev);
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+	return bound;
+}
+
+static int zj_wlan_show(struct seq_file *s, void *unused)
+{
+	struct zj_wlan_resources res = {};
+	struct device_node *np = of_find_node_by_path("/soc/qcom,wcn6750");
+	struct device_node *pil = of_find_node_by_path("/soc/qcom,wpss@8a00000");
+	int ret = zj_wlan_resolve(np, &res);
+
+	of_node_put(np);
+	seq_printf(s, "v=2 layout_rc=%d wpss_ref=%u msa_kib=%llu pas_built=%u\n",
+		   ret, !!res.wpss, ret ? 0ULL : (u64)resource_size(&res.msa) >> 10,
+		   IS_ENABLED(CONFIG_QCOM_Q6V5_PAS));
+	seq_printf(s, "cx_corner=%d mx_corner=%d genpd_dt=%u\n",
+		   zj_proxy_corner(pil, "vdd_cx-supply", "qcom,vdd_cx-uV-uA", "cx.lvl"),
+		   zj_proxy_corner(pil, "vdd_mx-supply", "qcom,vdd_mx-uV-uA", "mx.lvl"),
+		   pil && of_property_present(pil, "power-domains"));
+	seq_printf(s, "signals_rc=%d smp2p_bound=%d qmp_bound=%d rsc_bound=%d\n",
+		   zj_wpss_signals(pil), zj_supplier_bound("/soc/qcom,smp2p-wpss"),
+		   zj_supplier_bound("/soc/qcom,qmp-aop@c300000"),
+		   zj_supplier_bound("/soc/rsc@18200000"));
+	of_node_put(pil);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(zj_wlan);
+
 void zj_ffs_event(enum zj_ffs_step step, int status)
 {
 	static const char * const names[ZJF_COUNT] = {
@@ -4892,6 +5178,13 @@ void zj_ffs_event(enum zj_ffs_step step, int status)
 
 	raw_spin_lock_irqsave(&zju_lock, flags);
 	e->last = (u32)jiffies;
+	if (!status && step == ZJF_DONE_IN) {
+		zj_usb_log.in_ok = e->last;
+		zj_usb_log.valid |= BIT(0);
+	} else if (!status && step == ZJF_DONE_OUT) {
+		zj_usb_log.out_ok = e->last;
+		zj_usb_log.valid |= BIT(1);
+	}
 	if (step <= ZJF_RESUME || !e->count || status)
 		zj_usb_record_locked(names[step], status);
 	if (!e->count++)
@@ -4901,6 +5194,8 @@ void zj_ffs_event(enum zj_ffs_step step, int status)
 		e->errors++;
 		e->last_error = status;
 	}
+	zj_gap_locked(step, status, e->last);
+	zj_flow_locked(step, status);
 	raw_spin_unlock_irqrestore(&zju_lock, flags);
 }
 
@@ -4973,17 +5268,25 @@ DEFINE_SHOW_ATTRIBUTE(zj_usb);
 static int zj_display_show(struct seq_file *s, void *unused)
 {
 	typeof(zj_ctl) ctl;
+	typeof(zj_ctl_error) error;
+	u32 skip_empty;
 	unsigned long flags;
 	unsigned int i;
 
 	raw_spin_lock_irqsave(&zj_ctl_lock, flags);
 	ctl = zj_ctl;
+	error = zj_ctl_error;
+	skip_empty = zj_ctl_skip_empty;
 	raw_spin_unlock_irqrestore(&zj_ctl_lock, flags);
 
 	seq_printf(s, "v=1 hz=%d tick=%u ctl_seq=%u consumed=%u empty=%u\n",
 		   HZ, (u32)jiffies, ctl.seq, ctl.consumed, ctl.empty);
 	seq_printf(s, "ctl_wait ok=%u timeout=%u other=%u poll_clear=%u poll_hit=%u\n",
 		   ctl.success, ctl.timeout, ctl.other, ctl.poll_clear, ctl.poll_hit);
+	seq_printf(s, "ctl_breakdown wouldblock_empty=%u other_remaining=%u\n",
+		   skip_empty, ctl.other - skip_empty);
+	seq_printf(s, "ctl_last_error rc=%d tick=%u seq=%u before=%u after=%u poll=%u\n",
+		   error.rc, error.tick, error.seq, error.before, error.after, error.poll);
 	seq_printf(s, "commit_wait ctl_ok=%u ctl_err=%u tx_ok=%u tx_err=%u\n",
 		   atomic_read(&zj_wait_counts[0]), atomic_read(&zj_wait_counts[1]),
 		   atomic_read(&zj_wait_counts[2]), atomic_read(&zj_wait_counts[3]));
@@ -5002,6 +5305,9 @@ static int __init zj_l3_init(void)
 {
 	debugfs_create_file("zijin_usb", 0400, NULL, NULL, &zj_usb_fops);
 	debugfs_create_file("zijin_usb_trace", 0400, NULL, NULL, &zj_usb_trace_fops);
+	debugfs_create_file("zijin_usb_flow", 0400, NULL, NULL, &zj_flow_fops);
+	debugfs_create_file("zijin_usb_gaps", 0400, NULL, NULL, &zj_gaps_fops);
+	debugfs_create_file("zijin_wlan", 0400, NULL, NULL, &zj_wlan_fops);
 	debugfs_create_file("zijin_display", 0400, NULL, NULL, &zj_display_fops);
 	debugfs_create_file("zijin_frames", 0400, NULL, NULL, &zj_frames_fops);
 	debugfs_create_file("zijin_probe_times", 0400, NULL, NULL, &zj_probe_times_fops);

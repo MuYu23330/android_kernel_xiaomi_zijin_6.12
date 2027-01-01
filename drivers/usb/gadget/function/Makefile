@@ -7,6 +7,9 @@ ccflags-y			:= -I$(srctree)/drivers/usb/gadget/
 ccflags-y			+= -I$(srctree)/drivers/usb/gadget/udc/
 
 # USB Functions
+ifeq ($(CONFIG_ZIJIN_RESTART_ONLY),y)
+CFLAGS_f_fs.o += -DDYNAMIC_DEBUG_MODULE
+endif
 usb_f_acm-y			:= f_acm.o
 obj-$(CONFIG_USB_F_ACM)		+= usb_f_acm.o
 usb_f_ss_lb-y			:= f_loopback.o f_sourcesink.o

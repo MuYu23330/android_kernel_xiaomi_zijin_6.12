@@ -622,6 +622,31 @@ exit:
 	return retval;
 }
 
+/* This device's stock tree shares the node with Goodix. A missing TP ID
+ * alone is never a match. Only permit the verified zijin wiring; sensor
+ * detection in the core must still succeed before registering input.
+ */
+static bool zijin_tcm_wiring(struct spi_device *spi)
+{
+	struct device_node *np = spi->dev.of_node;
+	struct device_node *touch __free(device_node) =
+		of_find_node_by_path("/soc/spi@a94000/xiaomi_k9e_touch@0");
+	struct device_node *tlmm __free(device_node) =
+		of_find_node_by_path("/soc/pinctrl@f000000");
+	const char *model;
+	u32 irq[3], reset[3];
+
+	return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) && touch && np == touch && tlmm &&
+	       of_machine_is_compatible("qcom,yupik-idp") &&
+	       !of_property_read_string(of_root, "model", &model) && !strncmp(model, "zijin ", 6) &&
+	       spi->max_speed_hz == 20000000 && !spi_get_chipselect(spi, 0) &&
+	       !of_property_read_u32_array(np, "synaptics,irq-gpio", irq, 3) &&
+	       !of_property_read_u32_array(np, "synaptics,reset-gpio", reset, 3) &&
+	       irq[0] == tlmm->phandle && reset[0] == tlmm->phandle &&
+	       irq[1] == 81 && irq[2] == 0x2808 && reset[1] == 105 && !reset[2] &&
+	       of_property_present(np, "avdd-supply") && of_property_present(np, "iovdd-supply");
+}
+
 static int syna_tcm_spi_probe(struct spi_device *spi)
 {
 	struct gpio_desc *id;
@@ -629,12 +654,17 @@ static int syna_tcm_spi_probe(struct spi_device *spi)
 
 	if (!of_device_is_compatible(spi->dev.of_node, "xiaomi,k9e-spi"))
 		return -ENODEV;
-	id = devm_gpiod_get(&spi->dev, "tp-id", GPIOD_IN);
+	id = devm_gpiod_get_optional(&spi->dev, "tp-id", GPIOD_IN);
 	if (IS_ERR(id))
 		return dev_err_probe(&spi->dev, PTR_ERR(id), "missing TP ID\n");
-	retval = gpiod_get_value_cansleep(id);
-	if (retval <= 0)
-		return retval < 0 ? retval : -ENODEV;
+	if (id) {
+		retval = gpiod_get_value_cansleep(id);
+		if (retval <= 0)
+			return retval < 0 ? retval : -ENODEV;
+	} else if (of_property_present(spi->dev.of_node, "tp-id-gpios") ||
+		   !zijin_tcm_wiring(spi)) {
+		return -ENODEV;
+	}
 
 	LOGE(&spi->dev, "-----enter-----%s\n", __func__);
 	if (spi->controller->flags & SPI_CONTROLLER_HALF_DUPLEX) {
@@ -715,6 +745,7 @@ static void syna_tcm_spi_remove(struct spi_device *spi)
 }
 
 static const struct spi_device_id syna_tcm_id_table[] = {
+	{"k9e-spi", 0},
 	{SPI_MODULE_NAME, 0},
 	{},
 };

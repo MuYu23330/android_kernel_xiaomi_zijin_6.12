@@ -35,6 +35,20 @@ config QCOM_GENI_SE
 	  driver is also used to manage the common aspects of multiple Serial
 	  Engines present in the QUP.
 
+config ZIJIN_RQ_TIMER
+	bool "Zijin vendor IRQ balancer timer"
+	depends on ZIJIN_RESTART_ONLY && SMP && SYSFS
+	help
+	  Provide the cpu0 rq-stats timer without modifying the scheduler tick.
+
+config ZIJIN_HAPTIC_CHECK
+	bool "Zijin: identify Awinic on the dedicated GENI engine"
+	depends on ZIJIN_RESTART_ONLY && QCOM_GENI_SE=y && I2C_QCOM_GENI=y
+	help
+	  Read identification bytes over FIFO only, without registering a
+	  general adapter or activating the motor. Pulse only the verified
+	  GPIO35 reset and restore its input direction after identification.
+
 config QCOM_GSBI
 	tristate "QCOM General Serial Bus Interface"
 	depends on ARCH_QCOM || COMPILE_TEST

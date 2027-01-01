@@ -1114,11 +1114,6 @@ static void dpu_encoder_phys_cmd_prepare_for_kickoff(
 	 */
 	{
 		static bool zj_first_ko = true;
-		static int zj_ko_cnt;
-
-		zj_ko_cnt++;
-		if (zj_ko_cnt <= 5 || zj_ko_cnt % 20 == 0)
-			DRM_ERROR("zj-usb v373 kickoff#%d\n", zj_ko_cnt);
 
 		if (zj_first_ko) {
 			zj_first_ko = false;

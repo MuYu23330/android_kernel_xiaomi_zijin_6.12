@@ -2269,7 +2269,8 @@ extern void zj_log_store(const char *text, unsigned int len, bool truncated);
 /* Keep the M132 early-boot guard. Test standard kmsg separately, only
  * after userspace is running; the fallback remains available either way.
  */
-static bool zijin_late_ring;
+/* Keep early boot on the mirror; allow the normal log readers after init. */
+static bool zijin_late_ring = IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY);
 module_param_named(zijin_late_ring, zijin_late_ring, bool, 0600);
 
 __printf(4, 0)
@@ -3145,7 +3146,13 @@ static bool console_emit_next_record(struct console *con, bool *handover, int co
 
 	*handover = false;
 
-	if (!printk_get_next_message(&pmsg, con->seq, is_extended, true))
+	/* Android lowers console_loglevel during boot. Preserve probe evidence
+	 * in the debug RAM console only; UART and other consoles stay filtered.
+	 */
+	if (!printk_get_next_message(&pmsg, con->seq, is_extended,
+				     !(IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+				       IS_ENABLED(CONFIG_PSTORE_CONSOLE) &&
+				       !strcmp(con->name, "ramoops"))))
 		return false;
 
 	con->dropped += pmsg.dropped;

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Built into the PMIC arbiter only for the zijin review configuration. */
 #include <linux/debugfs.h>
+#include <linux/input.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/nvmem-provider.h>
 #include <linux/reboot.h>
@@ -205,11 +206,32 @@ static int zj_setup(struct platform_device *pdev)
 	return devm_register_reboot_notifier(dev, &zj_nb);
 }
 
+#if IS_BUILTIN(CONFIG_INPUT)
+#include "zijin-keys.h"
+#endif
+#ifdef CONFIG_ZIJIN_RTC_OBSERVER
+#include "zijin-rtc.h"
+#endif
+
 static int zj_only_probe(struct platform_device *pdev)
 {
 	int rc = zj_setup(pdev);
 
 	smp_store_release(&zj_probe_rc, rc);
 	dev_info(&pdev->dev, "zijin-restart: restricted probe rc=%d\n", rc);
+#if IS_BUILTIN(CONFIG_INPUT)
+	if (!rc) {
+		int keys = zj_keys_init(&pdev->dev, zj_gate.backend);
+
+		dev_info(&pdev->dev, "zj-keys: observer input rc=%d\n", keys);
+	}
+#endif
+#ifdef CONFIG_ZIJIN_RTC_OBSERVER
+	if (!rc) {
+		int status = zj_rtc_init(&pdev->dev, zj_gate.backend);
+
+		dev_info(&pdev->dev, "zj-rtc: observer registration rc=%d\n", status);
+	}
+#endif
 	return rc;
 }

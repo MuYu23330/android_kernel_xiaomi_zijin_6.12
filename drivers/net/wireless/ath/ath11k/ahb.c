@@ -12,6 +12,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/of_address.h>
 #include <linux/iommu.h>
+#include <linux/regulator/consumer.h>
 #include "ahb.h"
 #include "debug.h"
 #include "hif.h"
@@ -20,6 +21,7 @@
 #include "pcic.h"
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/soc/qcom/zijin-wlan.h>
 
 static const struct of_device_id ath11k_ahb_of_match[] = {
 	/* TODO: Should we change the compatible string to something similar
@@ -34,6 +36,12 @@ static const struct of_device_id ath11k_ahb_of_match[] = {
 	{ .compatible = "qcom,wcn6750-wifi",
 	  .data = (void *)ATH11K_HW_WCN6750_HW10,
 	},
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	/* Stock-only match: preflight, never the generic probe. */
+	{ .compatible = "qcom,wcn6750",
+	  .data = (void *)ATH11K_HW_WCN6750_HW10,
+	},
+#endif
 	{ .compatible = "qcom,ipq5018-wifi",
 	  .data = (void *)ATH11K_HW_IPQ5018_HW10,
 	},
@@ -794,6 +802,17 @@ static const struct ath11k_hif_ops ath11k_ahb_hif_ops_wcn6750 = {
 	.ce_irq_disable = ath11k_pci_disable_ce_irqs_except_wake_irq,
 };
 
+/* Only an explicitly opted-in DT with both compatible strings may reach
+ * this path. Do not claim ICNSS devices or start a remote on stock DT.
+ */
+static bool ath11k_zijin_stock(struct device *dev)
+{
+	return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+		of_device_is_compatible(dev->of_node, "qcom,wcn6750-wifi") &&
+		of_device_is_compatible(dev->of_node, "qcom,wcn6750") &&
+		of_property_read_bool(dev->of_node, "xiaomi,zijin-stock-wpss");
+}
+
 static int ath11k_core_get_rproc(struct ath11k_base *ab)
 {
 	struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
@@ -801,7 +820,14 @@ static int ath11k_core_get_rproc(struct ath11k_base *ab)
 	struct rproc *prproc;
 	phandle rproc_phandle;
 
-	if (of_property_read_u32(dev->of_node, "qcom,rproc", &rproc_phandle)) {
+	if (ath11k_zijin_stock(dev)) {
+		struct zj_wlan_resources res = {};
+		int ret = zj_wlan_resolve(dev->of_node, &res);
+
+		if (ret)
+			return ret;
+		rproc_phandle = res.wpss;
+	} else if (of_property_read_u32(dev->of_node, "qcom,rproc", &rproc_phandle)) {
 		ath11k_err(ab, "failed to get q6_rproc handle\n");
 		return -ENOENT;
 	}
@@ -816,9 +842,25 @@ static int ath11k_core_get_rproc(struct ath11k_base *ab)
 	return 0;
 }
 
+/* Keep the cleanup independent of ab, which can be freed on probe failure
+ * before the platform core releases the device's managed resources.
+ */
+struct ath11k_ahb_msi_map {
+	struct device *dev;
+	dma_addr_t iova;
+};
+
+static void ath11k_ahb_unmap_msi(void *data)
+{
+	struct ath11k_ahb_msi_map *map = data;
+
+	dma_unmap_resource(map->dev, map->iova, PAGE_SIZE, DMA_FROM_DEVICE, 0);
+}
+
 static int ath11k_ahb_setup_msi_resources(struct ath11k_base *ab)
 {
 	struct platform_device *pdev = ab->pdev;
+	struct ath11k_ahb_msi_map *map;
 	phys_addr_t msi_addr_pa;
 	dma_addr_t msi_addr_iova;
 	struct resource *res;
@@ -838,11 +880,21 @@ static int ath11k_ahb_setup_msi_resources(struct ath11k_base *ab)
 		return -ENOENT;
 	}
 
+	map = devm_kmalloc(ab->dev, sizeof(*map), GFP_KERNEL);
+	if (!map)
+		return -ENOMEM;
+
 	msi_addr_pa = res->start;
 	msi_addr_iova = dma_map_resource(ab->dev, msi_addr_pa, PAGE_SIZE,
 					 DMA_FROM_DEVICE, 0);
 	if (dma_mapping_error(ab->dev, msi_addr_iova))
 		return -ENOMEM;
+
+	map->dev = ab->dev;
+	map->iova = msi_addr_iova;
+	ret = devm_add_action_or_reset(ab->dev, ath11k_ahb_unmap_msi, map);
+	if (ret)
+		return ret;
 
 	ab->pci.msi.addr_lo = lower_32_bits(msi_addr_iova);
 	ab->pci.msi.addr_hi = upper_32_bits(msi_addr_iova);
@@ -1000,6 +1052,21 @@ static int ath11k_ahb_fw_resources_init(struct ath11k_base *ab)
 	if (!ab->hw_params.fixed_fw_mem)
 		return 0;
 
+	if (ath11k_zijin_stock(host_dev)) {
+		struct zj_wlan_resources res = {};
+
+		ret = zj_wlan_resolve(host_dev->of_node, &res);
+		if (ret)
+			return ret;
+		/* The resolver rejects any wifi-firmware child. As on the
+		 * standard no-child path, Linux owns no firmware IOMMU maps.
+		 */
+		ab_ahb->fw.msa_paddr = res.msa.start;
+		ab_ahb->fw.msa_size = resource_size(&res.msa);
+		ab_ahb->fw.use_tz = true;
+		return 0;
+	}
+
 	ret = ath11k_ahb_setup_msa_resources(ab);
 	if (ret) {
 		ath11k_err(ab, "failed to setup msa resources\n");
@@ -1117,6 +1184,65 @@ static int ath11k_ahb_fw_resource_deinit(struct ath11k_base *ab)
 	return 0;
 }
 
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+/* Called after platform_dma_configure(). No MMIO, DMA submissions, IRQ
+ * requests, regulator votes or remote boot. Do not retain driver ownership.
+ */
+static int zj_wlan_preflight(struct platform_device *pdev)
+{
+	static const char * const supplies[] = {
+		"vdd-1.3-rfa", "vdd-1.8-xo", "vdd-cx-mx",
+	};
+	struct device *dev = &pdev->dev;
+	struct zj_wlan_resources res = {};
+	struct iommu_domain *dom;
+	struct resource *msi;
+	struct regulator *reg;
+	u32 pool[2], geom[2];
+	int rc[3], i;
+
+	if (zj_wlan_resolve(dev->of_node, &res) ||
+	    of_property_read_u32_array(dev->of_node, "qcom,iommu-dma-addr-pool", pool, 2) ||
+	    of_property_read_u32_array(dev->of_node, "qcom,iommu-geometry", geom, 2) ||
+	    pool[0] != 0xa0000000 || pool[1] != 0x10000000 ||
+	    geom[0] != pool[0] || geom[1] != 0x10010000)
+		return -ENODEV;
+
+	dom = iommu_get_domain_for_dev(dev);
+	msi = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
+		reg = regulator_get_optional(dev, supplies[i]);
+		rc[i] = PTR_ERR_OR_ZERO(reg);
+		if (!rc[i])
+			regulator_put(reg);
+	}
+	dev_info(dev, "zj-wlan: preflight dma_domain=%d msi=%d rails=%d,%d,%d boot=0\n",
+		 dom && iommu_is_dma_domain(dom),
+		 msi && msi->start == 0x17a10040, rc[0], rc[1], rc[2]);
+	if (dom)
+		dev_info(dev, "zj-wlan: aperture=%#llx..%#llx forced=%d bus_limit=%#llx\n",
+			 dom->geometry.aperture_start, dom->geometry.aperture_end,
+			 dom->geometry.force_aperture, dev->bus_dma_limit);
+	if (rc[0] == -EPROBE_DEFER || rc[1] == -EPROBE_DEFER ||
+	    rc[2] == -EPROBE_DEFER)
+		return -EPROBE_DEFER;
+	if (dom && iommu_is_dma_domain(dom) && dev->dma_iommu &&
+	    dev->bus_dma_limit == 0xafffffffULL) {
+		dma_addr_t dma;
+		void *buf = dma_alloc_coherent(dev, PAGE_SIZE, &dma, GFP_KERNEL);
+		bool inside = buf && dma >= pool[0] &&
+			dma <= dev->bus_dma_limit - PAGE_SIZE + 1;
+		bool mapped = inside && iommu_iova_to_phys(dom, dma);
+
+		dev_info(dev, "zj-wlan: scratch alloc=%d inside=%d mapped=%d boot=0\n",
+			 !!buf, inside, mapped);
+		if (buf)
+			dma_free_coherent(dev, PAGE_SIZE, buf, dma);
+	}
+	return -ENODEV;
+}
+#endif
+
 static int ath11k_ahb_probe(struct platform_device *pdev)
 {
 	struct ath11k_base *ab;
@@ -1126,6 +1252,22 @@ static int ath11k_ahb_probe(struct platform_device *pdev)
 	int ret;
 
 	hw_rev = (uintptr_t)device_get_match_data(&pdev->dev);
+
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (of_device_is_compatible(pdev->dev.of_node, "qcom,wcn6750") &&
+	    !ath11k_zijin_stock(&pdev->dev))
+		return zj_wlan_preflight(pdev);
+#endif
+	if (ath11k_zijin_stock(&pdev->dev)) {
+		struct zj_wlan_resources res = {};
+
+		if (hw_rev != ATH11K_HW_WCN6750_HW10 ||
+		    !IS_REACHABLE(CONFIG_QCOM_Q6V5_PAS))
+			return -EOPNOTSUPP;
+		ret = zj_wlan_resolve(pdev->dev.of_node, &res);
+		if (ret)
+			return ret;
+	}
 
 	switch (hw_rev) {
 	case ATH11K_HW_IPQ8074:

@@ -25,6 +25,7 @@
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/soc/qcom/zijin-wlan.h>
 
 #include "qcom_common.h"
 #include "qcom_pil_info.h"
@@ -75,6 +76,9 @@ struct qcom_adsp {
 	struct device *proxy_pds[3];
 
 	int proxy_pd_count;
+	struct regulator *wpss_rails[2];
+	struct mutex wpss_lock;
+	unsigned int wpss_active;
 
 	const char *dtb_firmware_name;
 	int pas_id;
@@ -147,11 +151,70 @@ static void adsp_minidump(struct rproc *rproc)
 	qcom_minidump(rproc, adsp->minidump_id, adsp_segment_dump);
 }
 
+/* The downstream PIL votes for both rails before XO. Only relinquish
+ * our own consumer requests, never write a raw shared ARC corner.
+ */
+static void wpss_unvote_locked(struct qcom_adsp *adsp)
+{
+	while (adsp->wpss_active) {
+		struct regulator *reg = adsp->wpss_rails[adsp->wpss_active - 1];
+
+		if (regulator_disable(reg)) {
+			dev_err(adsp->dev, "zj-wpss: proxy disable failed\n");
+			return;
+		}
+		adsp->wpss_active--;
+		if (regulator_set_load(reg, 0) < 0)
+			dev_warn(adsp->dev, "zj-wpss: proxy load retained\n");
+		if (regulator_set_voltage(reg, 0, INT_MAX))
+			dev_warn(adsp->dev, "zj-wpss: proxy level retained\n");
+	}
+}
+
+static int wpss_vote(struct qcom_adsp *adsp)
+{
+	struct regulator *reg;
+	int ret;
+
+	mutex_lock(&adsp->wpss_lock);
+	if (adsp->wpss_active) {
+		mutex_unlock(&adsp->wpss_lock);
+		return -EBUSY;
+	}
+	while (adsp->wpss_active < ARRAY_SIZE(adsp->wpss_rails)) {
+		reg = adsp->wpss_rails[adsp->wpss_active];
+		ret = regulator_set_voltage(reg, 384, INT_MAX);
+		if (ret)
+			goto rollback;
+		ret = regulator_set_load(reg, 100000);
+		if (ret < 0)
+			goto drop_level;
+		ret = regulator_enable(reg);
+		if (ret)
+			goto drop_load;
+		adsp->wpss_active++;
+	}
+	mutex_unlock(&adsp->wpss_lock);
+	return 0;
+
+drop_load:
+	regulator_set_load(reg, 0);
+drop_level:
+	regulator_set_voltage(reg, 0, INT_MAX);
+rollback:
+	wpss_unvote_locked(adsp);
+	mutex_unlock(&adsp->wpss_lock);
+	return ret;
+}
+
 static int adsp_pds_enable(struct qcom_adsp *adsp, struct device **pds,
 			   size_t pd_count)
 {
 	int ret;
 	int i;
+
+	if (adsp->wpss_rails[0])
+		return wpss_vote(adsp);
 
 	for (i = 0; i < pd_count; i++) {
 		dev_pm_genpd_set_performance_state(pds[i], INT_MAX);
@@ -178,6 +241,13 @@ static void adsp_pds_disable(struct qcom_adsp *adsp, struct device **pds,
 			     size_t pd_count)
 {
 	int i;
+
+	if (adsp->wpss_rails[0]) {
+		mutex_lock(&adsp->wpss_lock);
+		wpss_unvote_locked(adsp);
+		mutex_unlock(&adsp->wpss_lock);
+		return;
+	}
 
 	for (i = 0; i < pd_count; i++) {
 		dev_pm_genpd_set_performance_state(pds[i], 0);
@@ -259,20 +329,37 @@ release_dtb_firmware:
 	return ret;
 }
 
+static void qcom_pas_handover(struct qcom_q6v5 *q6v5);
+
+static void zj_wpss_stage(struct qcom_adsp *adsp, const char *stage, int rc)
+{
+	if (adsp->wpss_rails[0])
+		dev_info(adsp->dev, "zj-wpss: stage=%s rc=%d\n", stage, rc);
+}
+
 static int adsp_start(struct rproc *rproc)
 {
 	struct qcom_adsp *adsp = rproc->priv;
 	int ret;
 
+	if (adsp->wpss_rails[0] &&
+	    (strcmp(rproc->firmware, "wpss.mdt") || adsp->pas_id != 6 ||
+	     adsp->mem_phys != 0x9ae00000 || adsp->mem_size != 0x1900000 ||
+	     !adsp->q6v5.wpss_mbox || !adsp->firmware))
+		return -EINVAL;
+	zj_wpss_stage(adsp, "enter", 0);
 	ret = qcom_q6v5_prepare(&adsp->q6v5);
+	zj_wpss_stage(adsp, "prepare", ret);
 	if (ret)
 		return ret;
 
 	ret = adsp_pds_enable(adsp, adsp->proxy_pds, adsp->proxy_pd_count);
+	zj_wpss_stage(adsp, "rails", ret);
 	if (ret < 0)
 		goto disable_irqs;
 
 	ret = clk_prepare_enable(adsp->xo);
+	zj_wpss_stage(adsp, "xo", ret);
 	if (ret)
 		goto disable_proxy_pds;
 
@@ -303,18 +390,21 @@ static int adsp_start(struct rproc *rproc)
 
 	ret = qcom_mdt_pas_init(adsp->dev, adsp->firmware, rproc->firmware, adsp->pas_id,
 				adsp->mem_phys, &adsp->pas_metadata);
+	zj_wpss_stage(adsp, "metadata", ret);
 	if (ret)
 		goto disable_px_supply;
 
 	ret = qcom_mdt_load_no_init(adsp->dev, adsp->firmware, rproc->firmware, adsp->pas_id,
 				    adsp->mem_region, adsp->mem_phys, adsp->mem_size,
 				    &adsp->mem_reloc);
+	zj_wpss_stage(adsp, "segments", ret);
 	if (ret)
 		goto release_pas_metadata;
 
 	qcom_pil_info_store(adsp->info_name, adsp->mem_phys, adsp->mem_size);
 
 	ret = qcom_scm_pas_auth_and_reset(adsp->pas_id);
+	zj_wpss_stage(adsp, "auth", ret);
 	if (ret) {
 		dev_err(adsp->dev,
 			"failed to authenticate image and release reset\n");
@@ -322,9 +412,13 @@ static int adsp_start(struct rproc *rproc)
 	}
 
 	ret = qcom_q6v5_wait_for_start(&adsp->q6v5, msecs_to_jiffies(5000));
+	zj_wpss_stage(adsp, "ready", ret);
 	if (ret == -ETIMEDOUT) {
+		int shutdown_rc;
+
 		dev_err(adsp->dev, "start timed out\n");
-		qcom_scm_pas_shutdown(adsp->pas_id);
+		shutdown_rc = qcom_scm_pas_shutdown(adsp->pas_id);
+		zj_wpss_stage(adsp, "timeout_shutdown", shutdown_rc);
 		goto release_pas_metadata;
 	}
 
@@ -338,6 +432,16 @@ static int adsp_start(struct rproc *rproc)
 	return 0;
 
 release_pas_metadata:
+	if (adsp->wpss_rails[0]) {
+		/* Synchronize with proxy-unvote before deciding who releases
+		 * the clocks. The handover IRQ may have arrived before ready.
+		 */
+		if (qcom_q6v5_unprepare(&adsp->q6v5))
+			qcom_pas_handover(&adsp->q6v5);
+		qcom_scm_pas_metadata_release(&adsp->pas_metadata);
+		adsp->firmware = NULL;
+		return ret;
+	}
 	qcom_scm_pas_metadata_release(&adsp->pas_metadata);
 	if (adsp->dtb_pas_id)
 		qcom_scm_pas_metadata_release(&adsp->dtb_pas_metadata);
@@ -366,6 +470,7 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 {
 	struct qcom_adsp *adsp = container_of(q6v5, struct qcom_adsp, q6v5);
 
+	zj_wpss_stage(adsp, "handover", 0);
 	if (adsp->px_supply)
 		regulator_disable(adsp->px_supply);
 	if (adsp->cx_supply)
@@ -402,8 +507,13 @@ static int adsp_stop(struct rproc *rproc)
 	if (handover)
 		qcom_pas_handover(&adsp->q6v5);
 
-	if (adsp->smem_host_id)
-		ret = qcom_smem_bust_hwspin_lock_by_host(adsp->smem_host_id);
+	if (adsp->smem_host_id) {
+		int cleanup = qcom_smem_bust_hwspin_lock_by_host(adsp->smem_host_id);
+
+		if (!adsp->wpss_rails[0] || !ret)
+			ret = cleanup;
+	}
+	zj_wpss_stage(adsp, "stop", ret);
 
 	return ret;
 }
@@ -683,6 +793,100 @@ static void adsp_unassign_memory_region(struct qcom_adsp *adsp)
 	}
 }
 
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+static const struct adsp_data zijin_wpss = {
+	.crash_reason_smem = 626,
+	.firmware_name = "wpss.mdt",
+	.pas_id = 6,
+	.auto_boot = false,
+	.load_state = "wpss",
+	.ssr_name = "wpss",
+	.sysmon_name = "wpss",
+	.ssctl_id = 0x19,
+	.smem_host_id = 13,
+};
+
+static int zijin_wpss_check(struct device *dev)
+{
+	struct device_node *np = dev->of_node, *wifi;
+	struct zj_wlan_resources res = {};
+	u32 id, cx[2], mx[2];
+	int ret;
+
+	wifi = of_find_node_by_path("/soc/qcom,wcn6750");
+	ret = zj_wlan_resolve(wifi, &res);
+	of_node_put(wifi);
+	if (ret || !np->phandle || np->phandle != res.wpss ||
+	    of_property_present(np, "firmware-name") ||
+	    of_property_read_u32(np, "qcom,pas-id", &id) || id != 6 ||
+	    of_property_match_string(np, "qcom,firmware-name", "wpss") != 0 ||
+	    of_property_read_u32(np, "qcom,smem-id", &id) || id != 626 ||
+	    of_property_read_u32(np, "qcom,ssctl-instance-id", &id) || id != 0x19 ||
+	    of_property_match_string(np, "clock-names", "xo") != 0)
+		return -ENODEV;
+	ret = zj_wpss_signals(np);
+	if (ret)
+		return ret;
+	if (of_property_count_u32_elems(np, "qcom,vdd_cx-uV-uA") != 2 ||
+	    of_property_count_u32_elems(np, "qcom,vdd_mx-uV-uA") != 2 ||
+	    of_property_read_u32_array(np, "qcom,vdd_cx-uV-uA", cx, 2) ||
+	    of_property_read_u32_array(np, "qcom,vdd_mx-uV-uA", mx, 2) ||
+	    cx[0] != 384 || mx[0] != 384 || cx[1] != 100000 || mx[1] != 100000)
+		return -EINVAL;
+	if (of_property_present(np, "power-domains") ||
+	    of_property_count_strings(np, "qcom,proxy-reg-names") != 2 ||
+	    of_property_match_string(np, "qcom,proxy-reg-names", "vdd_cx") != 0 ||
+	    of_property_match_string(np, "qcom,proxy-reg-names", "vdd_mx") != 1)
+		return -EINVAL;
+	return 0;
+}
+
+static int zijin_wpss_supplies(struct qcom_adsp *adsp)
+{
+	static const char * const names[] = { "vdd_cx", "vdd_mx" };
+	static const char * const props[] = { "vdd_cx-supply", "vdd_mx-supply" };
+	static const char * const resources[] = { "cx.lvl", "mx.lvl" };
+	struct device *dev = adsp->dev;
+	int i, ret;
+
+	mutex_init(&adsp->wpss_lock);
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct device_node *rail, *parent;
+		struct regulator *reg;
+		const char *name;
+		u32 set;
+		bool valid;
+
+		rail = of_parse_phandle(dev->of_node, props[i], 0);
+		if (!rail)
+			return -ENODEV;
+		parent = of_get_parent(rail);
+		valid = parent && of_device_is_available(parent) && of_device_is_available(rail) &&
+			of_device_is_compatible(parent, "qcom,rpmh-arc-regulator") &&
+			!of_property_read_string(parent, "qcom,resource-name", &name) &&
+			!strcmp(name, resources[i]) &&
+			!of_property_read_u32(rail, "qcom,set", &set) && set == 3;
+		of_node_put(parent);
+		of_node_put(rail);
+		if (!valid)
+			return -EINVAL;
+		reg = devm_regulator_get_optional(dev, names[i]);
+		if (IS_ERR(reg))
+			return dev_err_probe(dev, PTR_ERR(reg), "zj-wpss: %s unavailable\n", names[i]);
+		/* The legacy fixed shim has one selector and no ARC transport. */
+		ret = regulator_count_voltages(reg);
+		if (ret < 2)
+			return dev_err_probe(dev, ret < 0 ? ret : -EOPNOTSUPP,
+					     "zj-wpss: %s lacks ARC levels\n", names[i]);
+		ret = regulator_is_supported_voltage(reg, 384, 384);
+		if (ret <= 0)
+			return ret ?: -ERANGE;
+		adsp->wpss_rails[i] = reg;
+	}
+	return 0;
+}
+#endif
+
 static int adsp_probe(struct platform_device *pdev)
 {
 	const struct adsp_data *desc;
@@ -695,6 +899,13 @@ static int adsp_probe(struct platform_device *pdev)
 	desc = of_device_get_match_data(&pdev->dev);
 	if (!desc)
 		return -EINVAL;
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (desc == &zijin_wpss) {
+		ret = zijin_wpss_check(&pdev->dev);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
@@ -728,6 +939,15 @@ static int adsp_probe(struct platform_device *pdev)
 
 	adsp = rproc->priv;
 	adsp->dev = &pdev->dev;
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (desc == &zijin_wpss) {
+		/* Do not start a recovery loop on a failed bring-up. */
+		rproc->recovery_disabled = true;
+		ret = zijin_wpss_supplies(adsp);
+		if (ret)
+			return ret;
+	}
+#endif
 	adsp->rproc = rproc;
 	adsp->minidump_id = desc->minidump_id;
 	adsp->pas_id = desc->pas_id;
@@ -1419,6 +1639,9 @@ static const struct adsp_data sm8650_mpss_resource = {
 };
 
 static const struct of_device_id adsp_of_match[] = {
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	{ .name = "qcom,wpss", .compatible = "qcom,pil-tz-generic", .data = &zijin_wpss },
+#endif
 	{ .compatible = "qcom,msm8226-adsp-pil", .data = &msm8996_adsp_resource},
 	{ .compatible = "qcom,msm8953-adsp-pil", .data = &msm8996_adsp_resource},
 	{ .compatible = "qcom,msm8974-adsp-pil", .data = &adsp_resource_init},

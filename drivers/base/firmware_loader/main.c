@@ -471,6 +471,10 @@ static int fw_decompress_xz(struct device *dev, struct fw_priv *fw_priv,
 #define CUSTOM_FW_PATH_COUNT	10
 #define PATH_SIZE		255
 static char fw_path_para[CUSTOM_FW_PATH_COUNT][PATH_SIZE];
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+#include <linux/soc/qcom/zijin-bdf.h>
+static const char zj_wpss_dir[] = "/vendor/firmware_mnt/image";
+#endif
 static const char * const fw_path[] = {
 	fw_path_para[0],
 	fw_path_para[1],
@@ -505,7 +509,10 @@ static const char * const fw_path[] = {
 	 *   不再依赖 ueventd。v337 实测 GPU probe 发生在 init 起服务之后，
 	 *   /vendor 早已挂载。
 	 */
-	"/vendor/firmware"
+	"/vendor/firmware",
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	zj_wpss_dir,
+#endif
 };
 
 static char strpath[PATH_SIZE * CUSTOM_FW_PATH_COUNT];
@@ -605,6 +612,19 @@ fw_get_filesystem_firmware(struct device *device, struct fw_priv *fw_priv,
 		/* skip the unset customized path */
 		if (!fw_path[i][0])
 			continue;
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+		/* Only the split WPSS image and enumerated K9E WLAN files. Keep
+		 * search scope for modem, camera or other firmware requests.
+		 */
+		if (fw_path[i] == zj_wpss_dir) {
+			const char *n = fw_priv->fw_name;
+
+			if (*suffix || (!zj_bdf_allowed(n) && strcmp(n, "wpss.mdt") &&
+			    !(strlen(n) == 8 && !strncmp(n, "wpss.b0", 7) &&
+			      n[7] >= '0' && n[7] <= '7')))
+				continue;
+		}
+#endif
 
 		/* strip off \n from customized path */
 		maxlen = strlen(fw_path[i]);

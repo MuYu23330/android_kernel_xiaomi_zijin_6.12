@@ -894,6 +894,10 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
 	data = DSI_CLKOUT_TIMING_CTRL_T_CLK_POST(phy_shared_timings->clk_post) |
 		DSI_CLKOUT_TIMING_CTRL_T_CLK_PRE(phy_shared_timings->clk_pre);
 	dsi_write(msm_host, REG_DSI_CLKOUT_TIMING_CTRL, data);
+	if (trace)
+		pr_info("zj-k9e clkout: calculated=%u/%u selected=%#x readback=%#x\n",
+			phy_shared_timings->clk_pre, phy_shared_timings->clk_post,
+			data, dsi_read(msm_host, REG_DSI_CLKOUT_TIMING_CTRL));
 
 	if ((cfg_hnd->major == MSM_DSI_VER_MAJOR_6G) &&
 	    (cfg_hnd->minor > MSM_DSI_6G_VER_MINOR_V1_0) &&
@@ -1216,6 +1220,14 @@ static void dsi_sw_reset(struct msm_dsi_host *msm_host, bool takeover, bool firs
 
 	mutex_lock(&msm_host->reset_mutex);
 	ctrl = dsi_read(msm_host, REG_DSI_CTRL);
+	if (first && takeover) {
+		u32 timing = dsi_read(msm_host, REG_DSI_CLKOUT_TIMING_CTRL);
+		u32 ext = dsi_read(msm_host, REG_DSI_T_CLK_PRE_EXTEND);
+
+		/* The bootloader's original link rate is unknown. Observe only. */
+		pr_info("zj-k9e handoff: ctrl=%#x clkout=%#x ext=%#x\n",
+			ctrl, timing, ext);
+	}
 	if (!msm_host->id)
 		zj_frame(NULL, ZJF_DSI_RESET_IN, ctrl, current_work() == &msm_host->err_work);
 

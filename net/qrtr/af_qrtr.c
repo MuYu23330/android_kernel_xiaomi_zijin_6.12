@@ -834,12 +834,33 @@ static int qrtr_bind(struct socket *sock, struct sockaddr *saddr, int len)
 	if (len < sizeof(*addr) || addr->sq_family != AF_QIPCRTR)
 		return -EINVAL;
 
-	if (addr->sq_node != ipc->us.sq_node)
+	if (addr->sq_node != ipc->us.sq_node) {
+		if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) && addr->sq_port == QRTR_PORT_CTRL)
+			pr_info_once("zijin: control bind node mismatch rc=-22\n");
 		return -EINVAL;
+	}
 
 	lock_sock(sk);
 	rc = __qrtr_bind(sock, addr, sock_flag(sk, SOCK_ZAPPED));
 	release_sock(sk);
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) && addr->sq_port == QRTR_PORT_CTRL && rc) {
+		if (rc == -EACCES) {
+			/* Permission evaluation precedes xa_insert(). Record whether
+			 * the in-kernel controller already owns the port, without
+			 * handing off the socket or altering the caller's result.
+			 */
+			struct qrtr_sock *owner = qrtr_port_lookup(QRTR_PORT_CTRL);
+
+			pr_info_once("zijin: control bind permission rc=%d occupied=%u kernel_owner=%u\n",
+				     rc, !!owner, owner && owner->sk.sk_kern_sock);
+			if (owner)
+				qrtr_port_put(owner);
+		} else if (rc == -EADDRINUSE) {
+			pr_info_once("zijin: control port occupied rc=%d\n", rc);
+		} else {
+			pr_info_once("zijin: control bind failed rc=%d\n", rc);
+		}
+	}
 
 	return rc;
 }

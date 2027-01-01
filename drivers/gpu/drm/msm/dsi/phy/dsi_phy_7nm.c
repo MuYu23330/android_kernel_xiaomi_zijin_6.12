@@ -1169,6 +1169,14 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		u32 c12 = readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_12);
 		u32 c13 = readl(base + REG_DSI_7nm_PHY_CMN_TIMING_CTRL_13);
 
+		/* Pass the selected DPHY pair to the host, not the discarded
+		 * calculated pair. Never propagate arbitrary register values.
+		 */
+		if (c12 == k9e_dphy_timing[12] && c13 == k9e_dphy_timing[13] &&
+		    !timing->shared_timings.clk_pre_inc_by_2) {
+			timing->shared_timings.clk_pre = k9e_dphy_timing[12];
+			timing->shared_timings.clk_post = k9e_dphy_timing[13];
+		}
 		pr_info("zj-k9e phy bit=%lu cal=%#x str=%#x pre=%u post=%u rqst=%u c4=%#x c8=%#x c12=%#x c13=%#x\n",
 			clk_req->bitclk_rate, cal, str,
 			timing->shared_timings.clk_pre, timing->shared_timings.clk_post,

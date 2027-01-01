@@ -504,6 +504,9 @@ int geni_se_resources_off(struct geni_se *se);
 int geni_se_resources_on(struct geni_se *se);
 
 int geni_se_link_supplier(struct geni_se *se, struct device *dev);
+#ifdef CONFIG_ZIJIN_HAPTIC_CHECK
+int zj_aw_identify(struct geni_se *se);
+#endif
 
 int geni_se_clk_tbl_get(struct geni_se *se, unsigned long **tbl);
 

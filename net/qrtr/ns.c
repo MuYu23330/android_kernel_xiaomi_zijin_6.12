@@ -6,6 +6,9 @@
  */
 
 #include <linux/module.h>
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+#include <linux/debugfs.h>
+#endif
 #include <linux/qrtr.h>
 #include <linux/workqueue.h>
 #include <net/sock.h>
@@ -68,6 +71,21 @@ struct qrtr_node {
 	unsigned int id;
 	struct xarray servers;
 };
+
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+/* Count live WLFW v1/instance 3 entries on the stock WPSS node. The
+ * ordered namespace worker is the sole writer. Never expose server pointers
+ * or rely on rate-limited announcement logs for current availability.
+ */
+static atomic_t zj_wlfw = ATOMIC_INIT(0);
+static struct dentry *zj_wlfw_file;
+
+static int zj_is_wlfw(const struct qrtr_server *s)
+{
+	return s && s->node == 13 && s->service == 0x45 &&
+	       s->instance == ((3U << 8) | 1U);
+}
+#endif
 
 static struct qrtr_node *node_get(unsigned int node_id)
 {
@@ -249,10 +267,12 @@ static struct qrtr_server *server_add(unsigned int service,
 			pr_err("failed to add server [0x%x:0x%x] ret:%d\n",
 			       srv->service, srv->instance, xa_err(old));
 			goto err;
-		} else {
-			kfree(old);
 		}
 	}
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	atomic_add(zj_is_wlfw(srv) - zj_is_wlfw(old), &zj_wlfw);
+#endif
+	kfree(old);
 
 	trace_qrtr_ns_server_add(srv->service, srv->instance,
 				 srv->node, srv->port);
@@ -275,6 +295,10 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 		return -ENOENT;
 
 	xa_erase(&node->servers, port);
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (zj_is_wlfw(srv))
+		atomic_dec(&zj_wlfw);
+#endif
 
 	/* Broadcast the removal of local servers */
 	if (srv->node == qrtr_ns.local_node && bcast)
@@ -472,6 +496,11 @@ static int ctrl_cmd_new_server(struct sockaddr_qrtr *from,
 	srv = server_add(service, instance, node_id, port);
 	if (!srv)
 		return -EINVAL;
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (srv->node != qrtr_ns.local_node)
+		pr_info_ratelimited("zj-qrtr: remote service=%u instance=%u node=%u\n",
+				    service, instance, node_id);
+#endif
 
 	if (srv->node == qrtr_ns.local_node) {
 		ret = service_announce_new(&qrtr_ns.bcast_sq, srv);
@@ -630,6 +659,10 @@ static void qrtr_ns_worker(struct work_struct *work)
 		switch (cmd) {
 		case QRTR_TYPE_HELLO:
 			ret = ctrl_cmd_hello(&sq);
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+			pr_info_ratelimited("zj-qrtr: peer hello node=%u rc=%d\n",
+					    sq.sq_node, ret);
+#endif
 			break;
 		case QRTR_TYPE_BYE:
 			ret = ctrl_cmd_bye(&sq);
@@ -745,6 +778,11 @@ int qrtr_ns_init(void)
 	 */
 	module_put(qrtr_ns.sock->ops->owner);
 	module_put(qrtr_ns.sock->sk->sk_prot_creator->owner);
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	zj_wlfw_file = debugfs_create_dir("zijin_qrtr", NULL);
+	if (!IS_ERR_OR_NULL(zj_wlfw_file))
+		debugfs_create_atomic_t("wlfw_count", 0400, zj_wlfw_file, &zj_wlfw);
+#endif
 
 	return 0;
 
@@ -758,6 +796,9 @@ EXPORT_SYMBOL_GPL(qrtr_ns_init);
 
 void qrtr_ns_remove(void)
 {
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	debugfs_remove_recursive(zj_wlfw_file);
+#endif
 	cancel_work_sync(&qrtr_ns.work);
 	destroy_workqueue(qrtr_ns.workqueue);
 

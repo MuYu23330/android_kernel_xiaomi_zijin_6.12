@@ -5,6 +5,7 @@
  */
 #include <linux/auxiliary_bus.h>
 #include <linux/module.h>
+#include <linux/zijin_flight.h>
 #include <linux/mutex.h>
 #include <linux/of_device.h>
 #include <linux/power_supply.h>
@@ -485,8 +486,8 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
+	if (!READ_ONCE(battmgr->service_up))
+		return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) ? -ENODATA : -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP)
 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
@@ -682,8 +683,8 @@ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
+	if (!READ_ONCE(battmgr->service_up))
+		return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) ? -ENODATA : -EAGAIN;
 
 	ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
 	if (ret)
@@ -747,8 +748,8 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
+	if (!READ_ONCE(battmgr->service_up))
+		return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) ? -ENODATA : -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP)
 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
@@ -869,8 +870,8 @@ static int qcom_battmgr_wls_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
+	if (!READ_ONCE(battmgr->service_up))
+		return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) ? -ENODATA : -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP)
 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
@@ -1304,11 +1305,24 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 {
 	struct qcom_battmgr *battmgr = priv;
 
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY)) {
+		zj_flight_mark(ZJM_CHARGER, state == SERVREG_SERVICE_STATE_UP);
+		dev_info(battmgr->dev, "zj-power: charger service up=%d\n",
+			 state == SERVREG_SERVICE_STATE_UP);
+	}
 	if (state == SERVREG_SERVICE_STATE_UP) {
-		battmgr->service_up = true;
+		WRITE_ONCE(battmgr->service_up, true);
 		schedule_work(&battmgr->enable_work);
 	} else {
-		battmgr->service_up = false;
+		WRITE_ONCE(battmgr->service_up, false);
+	}
+	/* Re-publish on transitions, including loss of the remote. Missing
+	 * properties are omitted by power_supply_uevent, not reported as 0.
+	 */
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY)) {
+		power_supply_changed(battmgr->bat_psy);
+		power_supply_changed(battmgr->usb_psy);
+		power_supply_changed(battmgr->wls_psy);
 	}
 }
 

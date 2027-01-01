@@ -35,12 +35,22 @@ config SPMI_MSM_PMIC_ARB
 	  other devices that have the SPMI interface.
 
 config ZIJIN_RESTART_ONLY
-	bool "Zijin: restrict PMIC arbiter to restart reason only"
+	bool "Zijin: restrict PMIC writes to restart reason"
 	depends on SPMI_MSM_PMIC_ARB=y && NVMEM=y && !MFD_SPMI_PMIC
 	depends on ARM64 && OF && DEBUG_FS
 	help
 	  For the SM7325 zijin review image only. Do not create a bus, IRQ
-	  domain or PMIC children. Only service the verified restart cell.
+	  domain or PMIC children. Writes are confined to the restart cell.
+	  With built-in input support, sample verified key status bytes
+	  through the observer channel while the input device is open.
+
+config ZIJIN_RTC_OBSERVER
+	bool "Zijin: read the running PMK8350 RTC via the observer channel"
+	depends on ZIJIN_RESTART_ONLY && INPUT=y && RTC_CLASS=y
+	depends on !RTC_HCTOSYS && !RTC_SYSTOHC
+	help
+	  Expose raw, uncorrected seconds to the vendor time daemon. Never
+	  enable the oscillator, change time or operate the alarm registers.
 
 config SPMI_MTK_PMIF
 	tristate "Mediatek SPMI Controller (PMIC Arbiter)"

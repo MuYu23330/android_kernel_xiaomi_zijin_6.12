@@ -2,11 +2,13 @@
 // Copyright (c) 2017-2018, The Linux foundation. All rights reserved.
 
 #include <linux/clk.h>
+#include <linux/zijin_flight.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma/qcom-gpi-dma.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/log2.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -702,6 +704,8 @@ static bool geni_can_dma(struct spi_controller *ctlr,
 	struct spi_geni_master *mas = spi_controller_get_devdata(slv->controller);
 	u32 len, fifo_size;
 
+	if (mas->m_ahb)
+		return false;
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		return !mas->guard;
 
@@ -882,6 +886,25 @@ static int spi_geni_init(struct spi_geni_master *mas)
 
 	/* Width of Tx and Rx FIFO is same */
 	mas->fifo_width_bits = geni_se_get_tx_fifo_width(se);
+	fifo_disable = readl(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE;
+	if (mas->m_ahb) {
+		u32 rx_depth = geni_se_get_rx_fifo_depth(se);
+		bool guarded = of_property_read_bool(mas->dev->of_node,
+						    "xiaomi,se13-review-guard");
+
+		dev_info(mas->dev, "zj-se13: proto=%u fifo_off=%u tx=%u rx=%u width=%u\n",
+			 proto, fifo_disable, mas->tx_fifo_depth, rx_depth, mas->fifo_width_bits);
+		/* A stock FIFO-disabled engine must never fall back to the
+		 * dynamic channel pool. Only allow the paired static route after
+		 * the split domains, clock suppliers and ICC paths were validated.
+		 */
+		if (!!fifo_disable != guarded ||
+		    mas->tx_fifo_depth < 4 || rx_depth < mas->tx_fifo_depth ||
+		    mas->fifo_width_bits != 32) {
+			ret = -EOPNOTSUPP;
+			goto out_pm;
+		}
+	}
 
 	/*
 	 * Hardware programming guide suggests to configure
@@ -899,12 +922,15 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	else
 		mas->oversampling = 1;
 
-	fifo_disable = readl(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE;
 	switch (fifo_disable) {
 	case 1:
 		ret = spi_geni_grab_gpi_chan(mas);
 		if (ret)
 			goto out_pm;
+		if (mas->m_ahb && !mas->guard) {
+			ret = -EOPNOTSUPP;
+			goto out_pm;
+		}
 
 		mas->cur_xfer_mode = GENI_GPI_DMA;
 		geni_se_select_mode(se, GENI_GPI_DMA);
@@ -925,7 +951,14 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	}
 
 out_pm:
-	pm_runtime_put(mas->dev);
+	if (mas->m_ahb) {
+		int rc = pm_runtime_put_sync_suspend(mas->dev);
+
+		if (rc < 0)
+			return dev_err_probe(mas->dev, rc, "SE13 suspend failed\n");
+	} else {
+		pm_runtime_put(mas->dev);
+	}
 	return ret;
 }
 
@@ -1083,7 +1116,7 @@ static int setup_se_xfer(struct spi_transfer *xfer,
 	 * expected to fit into in 1 entry almost always, and if any
 	 * doesn't for any reason we fall back to FIFO mode anyway
 	 */
-	if (!xfer->tx_sg.nents && !xfer->rx_sg.nents)
+	if (mas->m_ahb || (!xfer->tx_sg.nents && !xfer->rx_sg.nents))
 		mas->cur_xfer_mode = GENI_SE_FIFO;
 	else if (xfer->tx_sg.nents > 1 || xfer->rx_sg.nents > 1) {
 		dev_warn_once(mas->dev, "Doing FIFO, cannot handle tx_nents-%d, rx_nents-%d\n",
@@ -1242,7 +1275,7 @@ static irqreturn_t geni_spi_isr(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int geni_check_se13(struct platform_device *pdev)
+static int geni_check_se13(struct platform_device *pdev, bool stock)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct of_phandle_args spec;
@@ -1252,7 +1285,7 @@ static int geni_check_se13(struct platform_device *pdev)
 	int i, ret;
 
 	/* The route guard is opt-in; the stock SE13 node follows normal probing. */
-	if (!guard)
+	if (!guard && !stock)
 		return 0;
 	if (!res || res->start != 0xa94000 ||
 	    !of_machine_is_compatible("qcom,yupik") ||
@@ -1269,7 +1302,7 @@ static int geni_check_se13(struct platform_device *pdev)
 		if (!i)
 			provider = spec.np->phandle;
 		if (provider != spec.np->phandle ||
-		    !of_property_read_bool(spec.np, "xiaomi,se13-review-route") ||
+		    (guard && !of_property_read_bool(spec.np, "xiaomi,se13-review-route")) ||
 		    spec.args_count != 5 || spec.args[0] != i || spec.args[1] != 5 ||
 		    spec.args[2] != 1 || spec.args[3] != 64 || spec.args[4] != BIT(1))
 			ret = -EINVAL;
@@ -1278,6 +1311,66 @@ static int geni_check_se13(struct platform_device *pdev)
 			return ret;
 	}
 	return 0;
+}
+
+/* Stock GSI uses the QUP wrapper for SPI payloads and GPI for rings.
+ * Validate both suppliers without requesting channels or touching GPI MMIO.
+ */
+static int geni_stock_domains(struct spi_geni_master *mas)
+{
+	struct of_phandle_args dma, ring, payload;
+	struct platform_device *gpi;
+	struct resource *res;
+	struct iommu_domain *a, *b;
+	u32 mask, dyn, ee, count;
+	int ret;
+
+	ret = of_parse_phandle_with_args(mas->dev->of_node, "dmas", "#dma-cells", 0, &dma);
+	if (ret)
+		return ret;
+	gpi = of_find_device_by_node(dma.np);
+	of_node_put(dma.np);
+	if (!gpi)
+		return -EPROBE_DEFER;
+	res = platform_get_resource(gpi, IORESOURCE_MEM, 0);
+	ret = -EINVAL;
+	if (!res || res->start != 0xa00000 || resource_size(res) != 0x60000 ||
+	    !of_device_is_compatible(gpi->dev.of_node, "qcom,gpi-dma") ||
+	    device_property_read_u32(&gpi->dev, "qcom,static-gpii-mask", &mask) || mask != 1 ||
+	    device_property_read_u32(&gpi->dev, "qcom,gpii-mask", &dyn) || dyn != 0x1e ||
+	    device_property_read_u32(&gpi->dev, "qcom,max-num-gpii", &count) || count != 12 ||
+	    device_property_read_u32(&gpi->dev, "qcom,gpi-ee-offset", &ee) || ee != 0x10000)
+		goto put;
+	ret = of_parse_phandle_with_args(gpi->dev.of_node, "iommus", "#iommu-cells", 0, &ring);
+	if (ret)
+		goto put;
+	ret = of_parse_phandle_with_args(mas->map_dev->of_node, "iommus", "#iommu-cells",
+					 0, &payload);
+	if (!ret) {
+		if (ring.np != payload.np || ring.args_count != 2 || payload.args_count != 2 ||
+		    ring.args[0] != 0x56 || payload.args[0] != 0x43 ||
+		    ring.args[1] || payload.args[1])
+			ret = -EINVAL;
+		of_node_put(payload.np);
+	}
+	of_node_put(ring.np);
+	if (ret)
+		goto put;
+	a = iommu_get_domain_for_dev(&gpi->dev);
+	b = iommu_get_domain_for_dev(mas->map_dev);
+	/* Stock GPI and QUP are siblings. GPI can still be waiting for
+	 * its SMMU while the wrapper already has its payload domain.
+	 * Missing domains may appear later; invalid domains must never pass.
+	 */
+	if (!a || !b)
+		ret = -EPROBE_DEFER;
+	else if (a == b || !iommu_is_dma_domain(a) || !iommu_is_dma_domain(b))
+		ret = -ENXIO;
+	dev_info(mas->dev, "zj-se13: GPII0 ring=56 payload=43 split_dma_rc=%d ring_ready=%d payload_ready=%d\n",
+		 ret, !!a, !!b);
+put:
+	put_device(&gpi->dev);
+	return ret;
 }
 
 static bool geni_legacy_touch(struct platform_device *pdev)
@@ -1297,7 +1390,7 @@ static bool geni_legacy_touch(struct platform_device *pdev)
 	return false;
 }
 
-/* Diagnostic only: resolve the sibling without enabling clocks or starting DMA. */
+/* Resolve the legacy sibling before enabling its clocks. */
 static int geni_legacy_resources(struct spi_geni_master *mas)
 {
 	struct device *dev = mas->dev;
@@ -1377,11 +1470,12 @@ static int spi_geni_probe_inner(struct platform_device *pdev, const char **stage
 	struct device *dev = &pdev->dev;
 	bool legacy = of_device_is_compatible(dev->of_node, "qcom,spi-geni");
 
-	if (legacy && !geni_legacy_touch(pdev))
+	if (legacy && (!geni_legacy_touch(pdev) ||
+		       device_property_read_bool(dev, "spi-slave")))
 		return -EOPNOTSUPP;
 
 	*stage = "route";
-	ret = geni_check_se13(pdev);
+	ret = geni_check_se13(pdev, legacy);
 	if (ret)
 		return dev_err_probe(dev, ret, "Invalid SE13 DMA route\n");
 
@@ -1439,10 +1533,11 @@ static int spi_geni_probe_inner(struct platform_device *pdev, const char **stage
 		ret = geni_legacy_resources(mas);
 		if (ret)
 			return dev_err_probe(dev, ret, "SE13 wrapper or AHB unavailable\n");
-		/* Intentional stop before runtime PM, register access or DMA. */
-		*stage = "diagnostic_stop";
-		dev_info(dev, "zj-se13: wrapper linked, AHB acquired; diagnostic stop\n");
-		return -EOPNOTSUPP;
+		*stage = "stock_gpi_domains";
+		ret = geni_stock_domains(mas);
+		if (ret)
+			return dev_err_probe(dev, ret, "SE13 GPI topology\n");
+		*stage = "legacy_fifo_resources";
 	} else {
 		mas->se.wrapper = dev_get_drvdata(dev->parent);
 		if (!mas->se.wrapper)
@@ -1500,6 +1595,7 @@ static int spi_geni_probe_inner(struct platform_device *pdev, const char **stage
 	if (ret)
 		return ret;
 
+	*stage = "engine_init";
 	ret = spi_geni_init(mas);
 	if (ret)
 		return ret;
@@ -1518,11 +1614,16 @@ static int spi_geni_probe_inner(struct platform_device *pdev, const char **stage
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		spi->flags = SPI_CONTROLLER_MUST_TX;
 
+	*stage = "engine_irq";
 	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, 0, dev_name(dev), spi);
 	if (ret)
 		return ret;
 
-	return devm_spi_register_controller(dev, spi);
+	*stage = "register";
+	ret = devm_spi_register_controller(dev, spi);
+	if (!ret)
+		*stage = "ready";
+	return ret;
 }
 
 static int spi_geni_probe(struct platform_device *pdev)
@@ -1539,6 +1640,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 		se13_stage = stage;
 		se13_rc = ret;
 		mutex_unlock(&se13_result_lock);
+		zj_flight_mark(ZJM_TOUCH, ret);
 	}
 	return ret;
 }

@@ -56,6 +56,13 @@ static int of_iommu_xlate(struct device *dev,
 		return -ENODEV;
 
 	ret = iommu_fwspec_init(dev, of_fwnode_handle(iommu_spec->np));
+	if (ret == -EPROBE_DEFER && IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+	    of_machine_is_compatible("qcom,yupik") &&
+	    of_device_is_compatible(dev->of_node, "qcom,wcn6750") &&
+	    of_device_is_compatible(iommu_spec->np, "qcom,qsmmu-v500") &&
+	    iommu_spec->args_count == 2 && iommu_spec->args[0] == 0x1c00 &&
+	    iommu_spec->args[1] == 1)
+		return ret;
 	if (ret == -EPROBE_DEFER && zj_sm7325_dpu(dev)) {
 		static atomic_t defers = ATOMIC_INIT(0);
 

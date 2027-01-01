@@ -1958,6 +1958,27 @@ static int gpi_ch_init(struct gchan *gchan)
 		goto exit_gpi_init;
 	}
 
+	/* Static SE13 is not part of the dynamic pool. Check both contexts
+	 * and the event ring before installing an IRQ or touching masks.
+	 * DEALLOC can leave stale state: reject that case too, never reset
+	 * an unowned context. Zero is necessary, not proof of ownership.
+	 */
+	if (gpii->se13) {
+		u32 state;
+
+		if (!gpii->clocks_held)
+			return -EHOSTDOWN;
+		state = gpi_read_reg(gpii, gpii->ev_cntxt_base_reg + CNTXT_0_CONFIG);
+		if (FIELD_GET(GPII_n_EV_k_CNTXT_0_CHSTATE, state) != EV_STATE_NOT_ALLOCATED)
+			return -EBUSY;
+		for (i = 0; i < MAX_CHANNELS_PER_GPII; i++) {
+			state = gpi_read_reg(gpii, gpii->gchan[i].ch_cntxt_base_reg +
+					     CNTXT_0_CONFIG);
+			if (FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE, state) != CH_STATE_NOT_ALLOCATED)
+				return -EBUSY;
+		}
+	}
+
 	/* allocate memory for event ring */
 	elements = CHAN_TRES << ev_factor;
 	ret = gpi_alloc_ring(&gpii->ev_ring, elements,
@@ -2305,6 +2326,49 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 	return dma_get_slave_channel(&gchan->vc.chan);
 }
 
+/* The stock GPI node has no clocks. SE13 supplies the two AHB clocks
+ * and its serial clock. Only clone references, never change the rate.
+ */
+static int gpi_se13_stock_clocks(struct device *dev, struct clk_bulk_data *clks)
+{
+	static const char * const names[] = { "m-ahb", "s-ahb", "se-clk" };
+	struct device_node *spi, *i2c;
+	struct of_phandle_args spec;
+	int i, ret = -EINVAL;
+
+	spi = of_find_node_by_path("/soc/spi@a94000");
+	i2c = of_find_node_by_path("/soc/i2c@a94000");
+	if (!spi || !of_device_is_available(spi) ||
+	    !of_device_is_compatible(spi, "qcom,spi-geni") ||
+	    (i2c && of_device_is_available(i2c)) ||
+	    of_count_phandle_with_args(spi, "dmas", "#dma-cells") != 2)
+		goto out;
+	for (i = 0; i < 2; i++) {
+		ret = of_parse_phandle_with_args(spi, "dmas", "#dma-cells", i, &spec);
+		if (ret)
+			goto out;
+		if (spec.np != dev->of_node || spec.args_count != 5 ||
+		    spec.args[0] != i || spec.args[1] != 5 ||
+		    spec.args[2] != QCOM_GPI_SPI || spec.args[3] != CHAN_TRES ||
+		    spec.args[4] != BIT(1))
+			ret = -EINVAL;
+		of_node_put(spec.np);
+		if (ret)
+			goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		clks[i].clk = devm_get_clk_from_child(dev, spi, names[i]);
+		if (IS_ERR(clks[i].clk)) {
+			ret = PTR_ERR(clks[i].clk);
+			goto out;
+		}
+	}
+out:
+	of_node_put(i2c);
+	of_node_put(spi);
+	return ret;
+}
+
 static int gpi_probe(struct platform_device *pdev)
 {
 	struct gpi_dev *gpi_dev;
@@ -2346,7 +2410,8 @@ static int gpi_probe(struct platform_device *pdev)
 	if (of_property_read_bool(pdev->dev.of_node, "xiaomi,se13-review-route")) {
 		u32 cells;
 
-		if (gpi_dev->res->start != 0xa00000 || ee_offset != 0x10000 ||
+		if (gpi_dev->res->start != 0xa00000 || resource_size(gpi_dev->res) != 0x60000 ||
+		    ee_offset != 0x10000 ||
 		    gpi_dev->max_gpii != 12 || gpi_dev->gpii_mask != 0x1e ||
 		    of_property_read_u32(pdev->dev.of_node, "#dma-cells", &cells) ||
 		    cells != 5 ||
@@ -2420,8 +2485,13 @@ static int gpi_probe(struct platform_device *pdev)
 			gpii->se13_clks[0].id = "m-ahb";
 			gpii->se13_clks[1].id = "s-ahb";
 			gpii->se13_clks[2].id = "se";
-			ret = devm_clk_bulk_get(&pdev->dev, ARRAY_SIZE(gpii->se13_clks),
-						gpii->se13_clks);
+			if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+			    of_machine_is_compatible("qcom,yupik-idp") &&
+			    !of_property_present(pdev->dev.of_node, "clocks"))
+				ret = gpi_se13_stock_clocks(&pdev->dev, gpii->se13_clks);
+			else
+				ret = devm_clk_bulk_get(&pdev->dev, ARRAY_SIZE(gpii->se13_clks),
+							gpii->se13_clks);
 			if (ret)
 				return dev_err_probe(&pdev->dev, ret, "Missing SE13 clocks\n");
 		}

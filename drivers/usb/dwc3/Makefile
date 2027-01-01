@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 # define_trace.h needs to know how to find our header
 CFLAGS_trace.o				:= -I$(src)
+ifeq ($(CONFIG_ZIJIN_RESTART_ONLY),y)
+CFLAGS_gadget.o += -DDYNAMIC_DEBUG_MODULE
+CFLAGS_ep0.o += -DDYNAMIC_DEBUG_MODULE
+CFLAGS_core.o += -DDYNAMIC_DEBUG_MODULE
+endif
 
 obj-$(CONFIG_USB_DWC3)			+= dwc3.o
 

@@ -945,6 +945,17 @@ config INPUT_RT5120_PWRKEY
 	  To compile this driver as a module, choose M here. the module will
 	  be called rt5120-pwrkey.
 
+config INPUT_ZIJIN_GOODIX
+	bool "Zijin Goodix platform transport"
+	depends on ZIJIN_RESTART_ONLY && OF_GPIO && REGULATOR && NET && COMPAT
+	help
+	  Provide the board-specific reset and IRQ interface used by the
+	  vendor fingerprint HAL. This is not a biometric implementation.
+	  Only enable on the fixed Zijin platform with the stock Goodix
+	  device tree and the system UID vendor service. It reserves
+	  netlink protocol 25 and does not synthesize navigation keys.
+	  If unsure, say N.
+
 config INPUT_STPMIC1_ONKEY
 	tristate "STPMIC1 PMIC Onkey support"
 	depends on MFD_STPMIC1

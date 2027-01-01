@@ -15,6 +15,10 @@
 #include <linux/ioport.h>
 #include <linux/firmware.h>
 #include <linux/of_irq.h>
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+#include <linux/soc/qcom/zijin-bdf.h>
+#include <linux/soc/qcom/zijin-wlan.h>
+#endif
 
 #define SLEEP_CLOCK_SELECT_INTERNAL_BIT	0x02
 #define HOST_CSTATE_BIT			0x04
@@ -2426,6 +2430,28 @@ static int ath11k_qmi_load_bdf_qmi(struct ath11k_base *ab,
 
 	memset(&bd, 0, sizeof(bd));
 
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+	if (ab->hw_rev == ATH11K_HW_WCN6750_HW10 &&
+	    of_device_is_compatible(dev->of_node, "qcom,wcn6750")) {
+		struct zj_wlan_resources res = {};
+		const char *name = zj_bdf_name(ab->qmi.target.board_id, regdb);
+
+		if (!name || zj_wlan_resolve(dev->of_node, &res))
+			return -ENODEV;
+		ret = request_firmware_direct(&bd.fw, name, dev);
+		if (ret) {
+			ath11k_warn(ab, "zj-wlan: cannot load %s: %d\n", name, ret);
+			goto out;
+		}
+		bd.data = bd.fw->data;
+		bd.len = bd.fw->size;
+		if (!bd.len || bd.fw->size > ab->hw_params.fw.board_size ||
+		    (!regdb && (bd.len < SELFMAG || memcmp(bd.data, ELFMAG, SELFMAG)))) {
+			ret = -EINVAL;
+			goto out;
+		}
+	} else
+#endif
 	if (regdb) {
 		ret = ath11k_core_fetch_regdb(ab, &bd);
 	} else {
@@ -2977,8 +3003,13 @@ static int ath11k_qmi_event_load_bdf(struct ath11k_qmi *qmi)
 		return ret;
 	}
 
-	if (ab->hw_params.supports_regdb)
-		ath11k_qmi_load_bdf_qmi(ab, true);
+	if (ab->hw_params.supports_regdb) {
+		ret = ath11k_qmi_load_bdf_qmi(ab, true);
+		if (ret && IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+		    ab->hw_rev == ATH11K_HW_WCN6750_HW10 &&
+		    of_device_is_compatible(ab->dev->of_node, "qcom,wcn6750"))
+			return ret;
+	}
 
 	ret = ath11k_qmi_load_bdf_qmi(ab, false);
 	if (ret < 0) {

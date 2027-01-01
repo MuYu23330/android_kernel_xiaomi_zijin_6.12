@@ -428,19 +428,27 @@ static void k9e_power_off(struct k9e_panel *ctx)
 static int k9e_reset(struct k9e_panel *ctx)
 {
 	size_t i;
+	int ret, samples[ARRAY_SIZE(k9e_reset_seq)];
 
 	/*
 	 * v170：GPIOD_ASIS 拿到的脚方向未定，gpiod_set_value() 对输入脚可能不驱动。
 	 * 这里先把方向定成输出并给高（复位低有效 → 高=不在复位），
 	 * 再按原厂 <1 11 0 1 1 11> 序列翻转。
 	 */
-	gpiod_direction_output(ctx->reset_gpio, 1);
+	zj_fix(ZJF_RESET_DONE, 0);
+	ret = gpiod_direction_output(ctx->reset_gpio, 1);
+	zj_fix(ZJF_RESET_RET, ret);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(k9e_reset_seq); i++) {
 		gpiod_set_value_cansleep(ctx->reset_gpio,
 					 k9e_reset_seq[i].level);
 		msleep(k9e_reset_seq[i].delay_ms);
+		samples[i] = gpiod_get_raw_value_cansleep(ctx->reset_gpio);
 	}
+	pr_info("zj-k9e reset: active_low=%d raw=%d/%d/%d\n",
+		gpiod_is_active_low(ctx->reset_gpio), samples[0], samples[1], samples[2]);
 
 	zj_fix(ZJF_RESET_RET, 0);
 	zj_fix(ZJF_RESET_DONE, 1);
@@ -558,6 +566,7 @@ static int k9e_init_dsc(struct drm_dsc_config *dsc)
 static int k9e_disable(struct drm_panel *panel);
 
 /* enable()：host 已上电，这里才下发原厂 on-command、PPS 和亮度。 */
+#include <linux/zijin_flight.h>
 static int k9e_enable(struct drm_panel *panel)
 {
 	struct k9e_panel *ctx = to_k9e(panel);
@@ -565,6 +574,7 @@ static int k9e_enable(struct drm_panel *panel)
 	int ret;
 	unsigned long left;
 
+	zj_flight_mark(ZJM_ON_START, 0);
 	pr_info("zj-usb v373 panel: k9e_enable enter\n");
 	left = wait_for_completion_timeout(&ctx->power_done,
 					   msecs_to_jiffies(K9E_POWER_TIMEOUT_MS));
@@ -574,12 +584,14 @@ static int k9e_enable(struct drm_panel *panel)
 		zj_fix(ZJF_SUPPLY_OK, 0);
 		zj_fix(ZJF_ENABLE_RET, ret);
 		pr_err("zj-usb v373 panel: k9e power timeout\n");
+		zj_flight_mark(ZJM_ON_END, ret);
 		return ret;
 	}
 	if (ctx->power_ret) {
 		ret = ctx->power_ret;
 		zj_fix(ZJF_ENABLE_RET, ret);
 		pr_err("zj-usb v373 panel: k9e power failed ret=%d\n", ret);
+		zj_flight_mark(ZJM_ON_END, ret);
 		return ret;
 	}
 	pr_info("zj-usb v373 panel: k9e power ready\n");
@@ -587,8 +599,11 @@ static int k9e_enable(struct drm_panel *panel)
 	zj_fix(ZJF_ONCMD_CNT, (long)ARRAY_SIZE(k9e_on_cmds));
 
 	ret = k9e_reset(ctx);
-	if (ret)
-		goto rollback;
+	if (ret) {
+		zj_flight_mark(ZJM_ON_END, ret);
+		zj_fix(ZJF_ENABLE_RET, ret);
+		return ret;
+	}
 
 	if (ctx->link->dsc)
 		ret = k9e_send_on(ctx, ZJF_ONCMD_RET, ZJF_ONCMD_IDX);
@@ -625,6 +640,9 @@ static int k9e_enable(struct drm_panel *panel)
 	/* msm host 的 transfer 成功时返回 DMA 字节数，不是 0 */
 	ret = 0;
 	zj_fix(ZJF_BRIGHT_RET, 0);
+	/* Keep enable write-only. On this host a timed-out DCS read retires
+	 * the shared TX page until reboot, blocking subsequent brightness I/O.
+	 */
 
 	/*
 	 * v211：**显式把背光拉到最亮**，不等用户态。
@@ -660,6 +678,7 @@ rollback:
 		pr_err("zj-dsc k9e enable rc=%d off rc=%d\n", ret, off_ret);
 	}
 out:
+	zj_flight_mark(ZJM_ON_END, ret);
 	zj_fix(ZJF_ENABLE_RET, ret);
 	return ret;
 }
@@ -669,11 +688,13 @@ static int k9e_disable(struct drm_panel *panel)
 	struct k9e_panel *ctx = to_k9e(panel);
 	int ret;
 
+	zj_flight_mark(ZJM_OFF_START, 0);
 	mutex_lock(&ctx->table_lock);
 	ret = k9e_xfer_seq(ctx, k9e_off_cmds, ARRAY_SIZE(k9e_off_cmds),
 			   "off", ZJF_DISABLE_RET, ZJF_OFFCMD_IDX);
 	mutex_unlock(&ctx->table_lock);
 	zj_fix(ZJF_DISABLE_RET, ret);
+	zj_flight_mark(ZJM_OFF_END, ret);
 	return ret;
 }
 

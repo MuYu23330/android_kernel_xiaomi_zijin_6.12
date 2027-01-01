@@ -18,6 +18,7 @@ struct qcom_q6v5 {
 
 	struct qcom_smem_state *state;
 	struct qmp *qmp;
+	struct zj_wpss_mbox *wpss_mbox;
 
 	struct icc_path *path;
 

@@ -21,6 +21,9 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/mm.h>
+#include <linux/random.h>
+#include <linux/reboot.h>
+#include <linux/sizes.h>
 
 #include "internal.h"
 #include "ram_internal.h"
@@ -310,6 +313,21 @@ static size_t ramoops_write_kmsg_hdr(struct persistent_ram_zone *prz,
 	return len;
 }
 
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+static u64 zj_log_token;
+static bool zj_log_active;
+static atomic64_t zj_console_bytes = ATOMIC64_INIT(0);
+
+static int zj_log_stats(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "token=%016llx bytes=%lld\n",
+			 READ_ONCE(zj_log_token), atomic64_read(&zj_console_bytes));
+}
+
+static const struct kernel_param_ops zj_log_ops = { .get = zj_log_stats };
+module_param_cb(zijin_stats, &zj_log_ops, NULL, 0400);
+#endif
+
 static int notrace ramoops_pstore_write(struct pstore_record *record)
 {
 	struct ramoops_context *cxt = record->psi->data;
@@ -319,7 +337,12 @@ static int notrace ramoops_pstore_write(struct pstore_record *record)
 	if (record->type == PSTORE_TYPE_CONSOLE) {
 		if (!cxt->cprz)
 			return -ENOMEM;
-		persistent_ram_write(cxt->cprz, record->buf, record->size);
+		if (persistent_ram_write(cxt->cprz, record->buf, record->size) != record->size)
+			return -EIO;
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+		if (zj_log_active)
+			atomic64_add(record->size, &zj_console_bytes);
+#endif
 		return 0;
 	} else if (record->type == PSTORE_TYPE_FTRACE) {
 		int zonenum;
@@ -727,6 +750,7 @@ static int ramoops_probe(struct platform_device *pdev)
 	struct ramoops_platform_data pdata_local;
 	struct ramoops_context *cxt = &oops_cxt;
 	size_t dump_mem_sz;
+	u32 layout_sig = 0;
 	phys_addr_t paddr;
 	int err = -EINVAL;
 
@@ -784,16 +808,37 @@ static int ramoops_probe(struct platform_device *pdev)
 
 	paddr = cxt->phys_addr;
 
+	/* Never parse the previous non-ECC layout as a protected record. */
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+	if (zj_log_active && pdata->ecc_info.ecc_size == 64)
+		layout_sig = 0x5a4a0140;
+#endif
 	dump_mem_sz = cxt->size - cxt->console_size - cxt->ftrace_size
 			- cxt->pmsg_size;
 	err = ramoops_init_przs("dmesg", dev, cxt, &cxt->dprzs, &paddr,
 				dump_mem_sz, cxt->record_size,
-				&cxt->max_dump_cnt, 0, 0);
+				&cxt->max_dump_cnt, layout_sig, 0);
 	if (err)
 		goto fail_init;
 
-	err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
-			       cxt->console_size, 0);
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+	/* The previous unwrapped console contained non-log words at
+	 * offset 0x200 including the persistent_ram_buffer header.
+	 * Leave the entire first page untouched across warm resets.
+	 * Preserve all six dump zones and the end of the reservation.
+	 */
+	if (zj_log_active && layout_sig == 0x5a4a0140 &&
+	    cxt->console_size == SZ_512K && cxt->max_dump_cnt == 6 &&
+	    paddr == 0xa9180000ULL) {
+		paddr += SZ_4K;
+		err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
+				       SZ_512K - SZ_4K, 0x5a4a0240);
+		if (!err)
+			pr_info("zj-pstore: console_skip=4096 mapped=520192\n");
+	} else
+#endif
+		err = ramoops_init_prz("console", dev, cxt, &cxt->cprz, &paddr,
+				       cxt->console_size, layout_sig);
 	if (err)
 		goto fail_init;
 
@@ -914,6 +959,41 @@ static inline void ramoops_unregister_dummy(void)
 	dummy = NULL;
 }
 
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+/* Only repartition the already reserved stock debug region. No DT, boot
+ * header or global console level changes. A token links private snapshots
+ * across a warm boot without using the serial number or Android identity.
+ */
+static int zj_log_reboot(struct notifier_block *nb, unsigned long action, void *data)
+{
+	pr_info("zj-pstore: end token=%016llx action=%lu\n", zj_log_token, action);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block zj_log_nb = { .notifier_call = zj_log_reboot };
+
+static bool __init zj_log_layout(void)
+{
+	struct device_node *np;
+	struct resource res;
+	const char *model;
+	bool ok;
+
+	if (of_property_read_string(of_root, "model", &model) ||
+	    strcmp(model, "zijin based Qualcomm Technologies, Inc. SM7325") ||
+	    mem_name || mem_address != 0xa9000000ULL || mem_size != SZ_2M ||
+	    record_size != SZ_256K || ramoops_console_size || ramoops_pmsg_size ||
+	    ramoops_ftrace_size != SZ_4K || mem_type || ramoops_ecc)
+		return false;
+	np = of_find_compatible_node(NULL, NULL, "ramoops");
+	ok = np && of_device_is_available(np) &&
+	     !of_address_to_resource(np, 0, &res) &&
+	     res.start == mem_address && resource_size(&res) == mem_size;
+	of_node_put(np);
+	return ok;
+}
+#endif
+
 static void __init ramoops_register_dummy(void)
 {
 	struct ramoops_platform_data pdata;
@@ -946,6 +1026,22 @@ static void __init ramoops_register_dummy(void)
 	pdata.console_size = ramoops_console_size;
 	pdata.ftrace_size = ramoops_ftrace_size;
 	pdata.pmsg_size = ramoops_pmsg_size;
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+	if (zj_log_layout()) {
+		/* No PSTORE_FTRACE frontend in this build. Keep dmesg zones
+		 * exactly aligned: six 256 KiB records plus a 512 KiB console.
+		 */
+		if (!IS_ENABLED(CONFIG_PSTORE_FTRACE)) {
+			pdata.ftrace_size = 0;
+			pdata.console_size = SZ_512K;
+			/* RS(192,128): correct up to 32 damaged symbols per
+			 * full block, including damage to parity itself.
+			 */
+			ramoops_ecc = 64;
+			zj_log_active = true;
+		}
+	}
+#endif
 	/* If "max_reason" is set, its value has priority over "dump_oops". */
 	if (ramoops_max_reason >= 0)
 		pdata.max_reason = ramoops_max_reason;
@@ -979,6 +1075,19 @@ static int __init ramoops_init(void)
 
 	ramoops_register_dummy();
 	ret = platform_driver_register(&ramoops_driver);
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+	if (!ret && zj_log_active && oops_cxt.cprz &&
+	    oops_cxt.max_dump_cnt == 6 && ramoops_console_size == SZ_512K) {
+		WRITE_ONCE(zj_log_token, get_random_u64());
+		pr_info("zj-pstore: ecc=%d usable=%zu corrected=%d bad=%d\n",
+			oops_cxt.cprz->ecc_info.ecc_size, oops_cxt.cprz->buffer_size,
+			oops_cxt.cprz->corrected_bytes, oops_cxt.cprz->bad_blocks);
+		pr_info("zj-pstore: begin token=%016llx slots=6 console=524288\n",
+			zj_log_token);
+		if (register_reboot_notifier(&zj_log_nb))
+			pr_warn("zj-pstore: reboot marker unavailable\n");
+	}
+#endif
 	if (ret != 0)
 		ramoops_unregister_dummy();
 
@@ -988,6 +1097,10 @@ postcore_initcall(ramoops_init);
 
 static void __exit ramoops_exit(void)
 {
+#if defined(CONFIG_ZIJIN_RESTART_ONLY) && defined(CONFIG_PSTORE_CONSOLE)
+	if (zj_log_active)
+		unregister_reboot_notifier(&zj_log_nb);
+#endif
 	platform_driver_unregister(&ramoops_driver);
 	ramoops_unregister_dummy();
 }

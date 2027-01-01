@@ -19,6 +19,7 @@
 #include <linux/slab.h>
 #include <linux/soc/qcom/mdt_loader.h>
 #include <linux/soc/qcom/smem.h>
+#include <linux/soc/qcom/zijin-edge.h>
 
 #include "remoteproc_internal.h"
 #include "qcom_common.h"
@@ -232,12 +233,21 @@ void qcom_add_glink_subdev(struct rproc *rproc, struct qcom_rproc_glink *glink,
 	struct device *dev = &rproc->dev;
 
 	glink->node = of_get_child_by_name(dev->parent->of_node, "glink-edge");
+	if (!glink->node && IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) && ssr_name) {
+		if (!strcmp(ssr_name, "lpass") || !strcmp(ssr_name, "adsp"))
+			glink->node = zj_stock_edge(dev->parent->of_node, 2);
+		else if (!strcmp(ssr_name, "wpss"))
+			glink->node = zj_stock_edge(dev->parent->of_node, 13);
+	}
 	if (!glink->node)
 		return;
 
 	glink->ssr_name = kstrdup_const(ssr_name, GFP_KERNEL);
-	if (!glink->ssr_name)
+	if (!glink->ssr_name) {
+		of_node_put(glink->node);
+		glink->node = NULL;
 		return;
+	}
 
 	glink->dev = dev;
 	glink->subdev.start = glink_subdev_start;

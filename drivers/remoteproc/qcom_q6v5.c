@@ -7,6 +7,8 @@
  * Copyright (c) 2012-2013, The Linux Foundation. All rights reserved.
  */
 #include <linux/kernel.h>
+#include <linux/mailbox_client.h>
+#include <linux/mailbox/qmp.h>
 #include <linux/platform_device.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
@@ -14,6 +16,7 @@
 #include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/soc/qcom/smem.h>
 #include <linux/soc/qcom/smem_state.h>
+#include <linux/soc/qcom/zijin-edge.h>
 #include <linux/remoteproc.h>
 #include "qcom_common.h"
 #include "qcom_q6v5.h"
@@ -21,10 +24,66 @@
 #define Q6V5_LOAD_STATE_MSG_LEN	64
 #define Q6V5_PANIC_DELAY_MS	200
 
+/* The stock WPSS PIL uses msm_qmp, not the mainline AOSS QMP provider. */
+struct zj_wpss_mbox {
+	struct mbox_client client;
+	struct mbox_chan *chan;
+	struct qmp_pkt packet;
+	u32 payload[24];
+};
+
+static int zj_wpss_mbox_init(struct qcom_q6v5 *q6)
+{
+	struct device_node *np = q6->dev->of_node;
+	struct of_phandle_args args;
+	struct zj_wpss_mbox *m;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_MSM_QMP) || !q6->load_state ||
+	    strcmp(q6->load_state, "wpss") || !of_property_read_bool(np, "qcom,signal-aop") ||
+	    of_property_match_string(np, "mbox-names", "wpss-pil") != 0 ||
+	    of_count_phandle_with_args(np, "mboxes", "#mbox-cells") != 1)
+		return -EINVAL;
+	ret = of_parse_phandle_with_args(np, "mboxes", "#mbox-cells", 0, &args);
+	if (ret)
+		return ret;
+	if (!of_device_is_compatible(args.np, "qcom,qmp-mbox") ||
+	    !of_device_is_available(args.np) || args.args_count != 1 || args.args[0])
+		ret = -EINVAL;
+	of_node_put(args.np);
+	if (ret)
+		return ret;
+	m = devm_kzalloc(q6->dev, sizeof(*m), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	m->client.dev = q6->dev;
+	m->client.tx_block = true;
+	m->client.tx_tout = 1000;
+	m->chan = mbox_request_channel(&m->client, 0);
+	if (IS_ERR(m->chan))
+		return dev_err_probe(q6->dev, PTR_ERR(m->chan), "WPSS AOP mailbox\n");
+	m->packet.size = sizeof(m->payload);
+	m->packet.data = m->payload;
+	q6->wpss_mbox = m;
+	return 0;
+}
+
 static int q6v5_load_state_toggle(struct qcom_q6v5 *q6v5, bool enable)
 {
 	int ret;
 
+	if (q6v5->wpss_mbox) {
+		struct zj_wpss_mbox *m = q6v5->wpss_mbox;
+
+		memset(m->payload, 0, sizeof(m->payload));
+		snprintf((char *)m->payload, sizeof(m->payload),
+			 "{class: image, res: load_state, name: wpss, val: %s}",
+			 enable ? "on" : "off");
+		ret = mbox_send_message(m->chan, &m->packet);
+		if (ret < 0)
+			dev_err(q6v5->dev, "WPSS load state %d failed: %d\n", enable, ret);
+		return ret < 0 ? ret : 0;
+	}
 	if (!q6v5->qmp)
 		return 0;
 
@@ -156,7 +215,10 @@ int qcom_q6v5_wait_for_start(struct qcom_q6v5 *q6v5, int timeout)
 	int ret;
 
 	ret = wait_for_completion_timeout(&q6v5->start_done, timeout);
-	if (!ret)
+	/* Stock WPSS balances prepare's enable in unprepare, including
+	 * timeouts. Other clients retain their existing IRQ semantics.
+	 */
+	if (!ret && !q6v5->wpss_mbox)
 		disable_irq(q6v5->handover_irq);
 
 	return !ret ? -ETIMEDOUT : 0;
@@ -232,6 +294,22 @@ unsigned long qcom_q6v5_panic(struct qcom_q6v5 *q6v5)
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_panic);
 
+/* Only translate the two verified stock PIL nodes. Never use positional IRQs:
+ * proxy-unvote precedes err-ready in the stock binding.
+ */
+static bool q6v5_zijin_pil(struct device_node *np)
+{
+	struct device_node *edge;
+
+	if (!np || !of_device_is_compatible(np, "qcom,pil-tz-generic"))
+		return false;
+	edge = zj_stock_edge(np, of_node_name_eq(np, "qcom,wpss") ? 13 : 2);
+	if (!edge)
+		return false;
+	of_node_put(edge);
+	return true;
+}
+
 /**
  * qcom_q6v5_init() - initializer of the q6v5 common struct
  * @q6v5:	handle to be initialized
@@ -247,6 +325,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		   struct rproc *rproc, int crash_reason, const char *load_state,
 		   void (*handover)(struct qcom_q6v5 *q6v5))
 {
+	bool stock = q6v5_zijin_pil(pdev->dev.of_node);
 	int ret;
 
 	q6v5->rproc = rproc;
@@ -257,7 +336,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	init_completion(&q6v5->start_done);
 	init_completion(&q6v5->stop_done);
 
-	q6v5->wdog_irq = platform_get_irq_byname(pdev, "wdog");
+	q6v5->wdog_irq = platform_get_irq_byname(pdev, stock ? "qcom,wdog" : "wdog");
 	if (q6v5->wdog_irq < 0)
 		return q6v5->wdog_irq;
 
@@ -270,7 +349,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		return ret;
 	}
 
-	q6v5->fatal_irq = platform_get_irq_byname(pdev, "fatal");
+	q6v5->fatal_irq = platform_get_irq_byname(pdev, stock ? "qcom,err-fatal" : "fatal");
 	if (q6v5->fatal_irq < 0)
 		return q6v5->fatal_irq;
 
@@ -283,7 +362,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		return ret;
 	}
 
-	q6v5->ready_irq = platform_get_irq_byname(pdev, "ready");
+	q6v5->ready_irq = platform_get_irq_byname(pdev, stock ? "qcom,err-ready" : "ready");
 	if (q6v5->ready_irq < 0)
 		return q6v5->ready_irq;
 
@@ -296,7 +375,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		return ret;
 	}
 
-	q6v5->handover_irq = platform_get_irq_byname(pdev, "handover");
+	q6v5->handover_irq = platform_get_irq_byname(pdev, stock ? "qcom,proxy-unvote" : "handover");
 	if (q6v5->handover_irq < 0)
 		return q6v5->handover_irq;
 
@@ -310,7 +389,7 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 	}
 	disable_irq(q6v5->handover_irq);
 
-	q6v5->stop_irq = platform_get_irq_byname(pdev, "stop-ack");
+	q6v5->stop_irq = platform_get_irq_byname(pdev, stock ? "qcom,stop-ack" : "stop-ack");
 	if (q6v5->stop_irq < 0)
 		return q6v5->stop_irq;
 
@@ -323,13 +402,20 @@ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
 		return ret;
 	}
 
-	q6v5->state = devm_qcom_smem_state_get(&pdev->dev, "stop", &q6v5->stop_bit);
+	q6v5->state = devm_qcom_smem_state_get(&pdev->dev, stock ? "qcom,force-stop" : "stop",
+					     &q6v5->stop_bit);
 	if (IS_ERR(q6v5->state)) {
 		dev_err(&pdev->dev, "failed to acquire stop state\n");
 		return PTR_ERR(q6v5->state);
 	}
 
 	q6v5->load_state = devm_kstrdup_const(&pdev->dev, load_state, GFP_KERNEL);
+	if (stock && of_node_name_eq(pdev->dev.of_node, "qcom,wpss")) {
+		q6v5->path = devm_of_icc_get(&pdev->dev, NULL);
+		if (IS_ERR(q6v5->path))
+			return PTR_ERR(q6v5->path);
+		return zj_wpss_mbox_init(q6v5);
+	}
 	q6v5->qmp = qmp_get(&pdev->dev);
 	if (IS_ERR(q6v5->qmp)) {
 		if (PTR_ERR(q6v5->qmp) != -ENODEV)
@@ -359,6 +445,11 @@ EXPORT_SYMBOL_GPL(qcom_q6v5_init);
  */
 void qcom_q6v5_deinit(struct qcom_q6v5 *q6v5)
 {
+	if (q6v5->wpss_mbox) {
+		mbox_free_channel(q6v5->wpss_mbox->chan);
+		q6v5->wpss_mbox = NULL;
+		return;
+	}
 	qmp_put(q6v5->qmp);
 }
 EXPORT_SYMBOL_GPL(qcom_q6v5_deinit);

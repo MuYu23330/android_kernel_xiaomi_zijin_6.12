@@ -8,6 +8,7 @@
 #include <linux/list.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/soc/qcom/zijin-edge.h>
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/mailbox_client.h>
@@ -235,10 +236,11 @@ static void qcom_smp2p_notify_in(struct qcom_smp2p *smp2p)
 	in = smp2p->in;
 
 	/* Match newly created entries */
-	for (i = smp2p->valid_entries; i < in->valid_entries; i++) {
+	for (i = smp2p->valid_entries;
+	     i < SMP2P_MAX_ENTRY && i < READ_ONCE(in->valid_entries); i++) {
 		list_for_each_entry(entry, &smp2p->inbound, node) {
 			memcpy(buf, in->entries[i].name, sizeof(buf));
-			if (!strcmp(buf, entry->name)) {
+			if (!strncmp(buf, entry->name, sizeof(buf))) {
 				entry->value = &in->entries[i].value;
 				break;
 			}
@@ -306,6 +308,10 @@ static irqreturn_t qcom_smp2p_intr(int irq, void *data)
 			goto out;
 		}
 
+		if (size < sizeof(*in)) {
+			dev_err_ratelimited(smp2p->dev, "Short SMP2P input: %zu\n", size);
+			goto out;
+		}
 		smp2p->in = in;
 	}
 
@@ -442,6 +448,8 @@ static int qcom_smp2p_outbound_entry(struct qcom_smp2p *smp2p,
 	char buf[SMP2P_MAX_ENTRY_NAME] = {};
 
 	/* Allocate an entry from the smem item */
+	if (out->valid_entries >= SMP2P_MAX_ENTRY)
+		return -ENOSPC;
 	strscpy(buf, entry->name, SMP2P_MAX_ENTRY_NAME);
 	memcpy(out->entries[out->valid_entries].name, buf, SMP2P_MAX_ENTRY_NAME);
 
@@ -464,6 +472,7 @@ static int qcom_smp2p_alloc_outbound_item(struct qcom_smp2p *smp2p)
 	struct smp2p_smem_item *out;
 	unsigned smem_id = smp2p->smem_items[SMP2P_OUTBOUND];
 	unsigned pid = smp2p->remote_pid;
+	size_t size;
 	int ret;
 
 	ret = qcom_smem_alloc(pid, smem_id, sizeof(*out));
@@ -474,12 +483,14 @@ static int qcom_smp2p_alloc_outbound_item(struct qcom_smp2p *smp2p)
 		return ret;
 	}
 
-	out = qcom_smem_get(pid, smem_id, NULL);
+	out = qcom_smem_get(pid, smem_id, &size);
 	if (IS_ERR(out)) {
 		dev_err(smp2p->dev, "Unable to acquire local smp2p item\n");
 		return PTR_ERR(out);
 	}
 
+	if (size < sizeof(*out))
+		return -EINVAL;
 	memset(out, 0, sizeof(*out));
 	out->magic = SMP2P_MAGIC;
 	out->local_pid = smp2p->local_pid;
@@ -536,6 +547,49 @@ static int smp2p_parse_ipc(struct qcom_smp2p *smp2p)
 	return 0;
 }
 
+/* The vendor tree also has MPSS and NSP edges. Do not acquire a channel,
+ * allocate SMEM or notify either of them on the zijin bring-up kernel.
+ */
+static bool zijin_smp2p_edge(struct qcom_smp2p *smp2p)
+{
+	struct device_node *np = smp2p->dev->of_node;
+	struct device_node *ipcc __free(device_node) =
+		of_find_node_by_path("/soc/qcom,ipcc@408000");
+	struct device_node *edge __free(device_node) = NULL;
+	const char *model;
+	u32 irq[3], mbox[3], parent, client;
+
+	if (of_property_read_string(of_root, "model", &model) ||
+	    strcmp(model, "zijin based Qualcomm Technologies, Inc. SM7325") ||
+	    of_property_count_u32_elems(np, "qcom,smem") != 2 ||
+	    !ipcc || !of_device_is_compatible(ipcc, "qcom,ipcc") ||
+	    !of_device_is_available(ipcc) || smp2p->local_pid ||
+	    of_property_read_u32(np, "interrupt-parent", &parent) ||
+	    parent != ipcc->phandle ||
+	    of_property_count_u32_elems(np, "mboxes") != 3 ||
+	    of_property_read_u32_array(np, "mboxes", mbox, 3) ||
+	    of_property_count_u32_elems(np, "interrupts") != 3 ||
+	    of_property_read_u32_array(np, "interrupts", irq, 3) ||
+	    of_property_present(np, "interrupts-extended"))
+		return false;
+
+	if (of_node_name_eq(np, "qcom,smp2p-wpss") &&
+	    smp2p->remote_pid == 13 && smp2p->smem_items[0] == 617 &&
+	    smp2p->smem_items[1] == 616)
+		client = 24;
+	else if (of_node_name_eq(np, "qcom,smp2p-adsp") &&
+		 smp2p->remote_pid == 2 && smp2p->smem_items[0] == 443 &&
+		 smp2p->smem_items[1] == 429)
+		client = 3;
+	else
+		return false;
+
+	edge = of_find_node_by_path(client == 24 ? "/soc/qcom,smp2p-wpss" :
+				    "/soc/qcom,smp2p-adsp");
+	return edge == np && mbox[0] == parent && mbox[1] == client && mbox[2] == 2 &&
+	       irq[0] == client && irq[1] == 2 && irq[2] == IRQ_TYPE_EDGE_RISING;
+}
+
 static int qcom_smp2p_probe(struct platform_device *pdev)
 {
 	struct smp2p_entry *entry;
@@ -569,6 +623,10 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	ret = of_property_read_u32(pdev->dev.of_node, key, &smp2p->remote_pid);
 	if (ret)
 		goto report_read_failure;
+
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) &&
+	    (!of_machine_is_compatible("qcom,yupik-idp") || !zijin_smp2p_edge(smp2p)))
+		return -ENODEV;
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -648,6 +706,9 @@ static int qcom_smp2p_probe(struct platform_device *pdev)
 	if (ret)
 		goto set_wake_irq_fail;
 
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY))
+		dev_info(&pdev->dev, "zj-smp2p: local edge ready pid=%u irq=%d\n",
+			 smp2p->remote_pid, irq);
 	return 0;
 
 set_wake_irq_fail:
@@ -690,6 +751,42 @@ static void qcom_smp2p_remove(struct platform_device *pdev)
 	smp2p->out->valid_entries = 0;
 }
 
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+/* Look up metadata only. Never create the peer's FIFOs, reset indices or
+ * treat pre-existing shared memory as proof that a remote is running.
+ */
+static ssize_t peer_items_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct qcom_smp2p *edge = dev_get_drvdata(dev);
+	unsigned int items[] = { edge->smem_items[SMP2P_INBOUND], 478, 479, 480 };
+	int n, i;
+	struct device_node *pil, *glink;
+
+	if (!zijin_smp2p_edge(edge))
+		return -ENODEV;
+	pil = of_find_node_by_path(edge->remote_pid == 2 ? "/soc/qcom,lpass@3700000" :
+							    "/soc/qcom,wpss@8a00000");
+	glink = zj_stock_edge(pil, edge->remote_pid);
+	n = sysfs_emit(buf, "pid=%u stock_edge=%u", edge->remote_pid, !!glink);
+	of_node_put(glink);
+	of_node_put(pil);
+	for (i = 0; i < ARRAY_SIZE(items); i++) {
+		size_t len = 0;
+		void *p = qcom_smem_get(edge->remote_pid, items[i], &len);
+
+		n += sysfs_emit_at(buf, n, " item%u=%zd", items[i],
+				   IS_ERR(p) ? PTR_ERR(p) : (ssize_t)len);
+	}
+	return n + sysfs_emit_at(buf, n, "\n");
+}
+static DEVICE_ATTR_RO(peer_items);
+static struct attribute *zijin_peer_attrs[] = {
+	&dev_attr_peer_items.attr, NULL,
+};
+ATTRIBUTE_GROUPS(zijin_peer);
+#endif
+
 static const struct of_device_id qcom_smp2p_of_match[] = {
 	{ .compatible = "qcom,smp2p" },
 	{}
@@ -701,6 +798,9 @@ static struct platform_driver qcom_smp2p_driver = {
 	.remove_new = qcom_smp2p_remove,
 	.driver  = {
 		.name  = "qcom_smp2p",
+#ifdef CONFIG_ZIJIN_RESTART_ONLY
+		.dev_groups = zijin_peer_groups,
+#endif
 		.of_match_table = qcom_smp2p_of_match,
 	},
 };

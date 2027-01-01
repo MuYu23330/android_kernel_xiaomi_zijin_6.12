@@ -7,6 +7,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/dma/qcom-gpi-dma.h>
 #include <linux/err.h>
+#include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -99,6 +100,9 @@ struct geni_i2c_dev {
 	struct dma_chan *rx_c;
 	bool gpi_mode;
 	bool abort_done;
+#ifdef CONFIG_ZIJIN_HAPTIC_CHECK
+	bool identify_only;
+#endif
 };
 
 struct geni_i2c_desc {
@@ -380,6 +384,10 @@ static void geni_i2c_tx_fsm_rst(struct geni_i2c_dev *gi2c)
 static void geni_i2c_rx_msg_cleanup(struct geni_i2c_dev *gi2c,
 				     struct i2c_msg *cur)
 {
+#ifdef CONFIG_ZIJIN_HAPTIC_CHECK
+	if (gi2c->identify_only && !gi2c->err && gi2c->cur_rd != cur->len)
+		gi2c->err = -EIO;
+#endif
 	gi2c->cur_rd = 0;
 	if (gi2c->dma_buf) {
 		if (gi2c->err)
@@ -392,6 +400,10 @@ static void geni_i2c_rx_msg_cleanup(struct geni_i2c_dev *gi2c,
 static void geni_i2c_tx_msg_cleanup(struct geni_i2c_dev *gi2c,
 				     struct i2c_msg *cur)
 {
+#ifdef CONFIG_ZIJIN_HAPTIC_CHECK
+	if (gi2c->identify_only && !gi2c->err && gi2c->cur_wr != cur->len)
+		gi2c->err = -EIO;
+#endif
 	gi2c->cur_wr = 0;
 	if (gi2c->dma_buf) {
 		if (gi2c->err)
@@ -674,6 +686,87 @@ static int geni_i2c_fifo_xfer(struct geni_i2c_dev *gi2c,
 
 	return num;
 }
+
+#ifdef CONFIG_ZIJIN_HAPTIC_CHECK
+/* Private, one-shot transfers. No adapter registration or userspace writes.
+ * Both messages are one byte, below the 32-byte SE DMA threshold.
+ */
+static int zj_aw_read(struct geni_i2c_dev *bus, u8 addr, u8 reg, u8 *value)
+{
+	struct i2c_msg msg[] = {
+		{ .addr = addr, .len = 1, .buf = &reg },
+		{ .addr = addr, .len = 1, .flags = I2C_M_RD, .buf = value },
+	};
+	int ret;
+
+	if ((addr != 0x5a && addr != 0x58) || (reg != 0 && reg != 0x64))
+		return -EINVAL;
+	if (readl(bus->se.base + SE_GENI_STATUS) & (M_GENI_CMD_ACTIVE | S_GENI_CMD_ACTIVE))
+		return -EBUSY;
+	if ((readl(bus->se.base + SE_GENI_IOS) & 3) != 3)
+		return -EBUSY;
+	bus->err = 0;
+	reinit_completion(&bus->done);
+	enable_irq(bus->irq);
+	ret = geni_i2c_fifo_xfer(bus, msg, ARRAY_SIZE(msg));
+	disable_irq(bus->irq);
+	bus->cur = NULL;
+	return ret == ARRAY_SIZE(msg) ? 0 : ret < 0 ? ret : -EIO;
+}
+
+int zj_aw_identify(struct geni_se *se)
+{
+	struct geni_i2c_dev *bus __free(kfree) = kzalloc(sizeof(*bus), GFP_KERNEL);
+	unsigned long rate = clk_get_rate(se->clk);
+	int ret;
+	u8 addr = 0x5a, id = 0xff, ef = 0xff;
+
+	if (!bus)
+		return -ENOMEM;
+	dev_info(se->dev, "zj-haptic: source=%lu\n", rate);
+	if (rate != 19200000)
+		return -ERANGE;
+	if (readl(se->base + SE_GENI_STATUS) & (M_GENI_CMD_ACTIVE | S_GENI_CMD_ACTIVE))
+		return -EBUSY;
+	bus->se = *se;
+	bus->identify_only = true;
+	bus->clk_freq_out = KHZ(400);
+	bus->tx_wm = 15;
+	ret = geni_i2c_clk_map_idx(bus);
+	if (ret)
+		return ret;
+	bus->irq = platform_get_irq(to_platform_device(se->dev), 0);
+	if (bus->irq < 0)
+		return bus->irq;
+	init_completion(&bus->done);
+	spin_lock_init(&bus->lock);
+	ret = request_irq(bus->irq, geni_i2c_irq, IRQF_NO_AUTOEN, dev_name(se->dev), bus);
+	if (ret)
+		return ret;
+	geni_se_init(se, 15, 16);
+	geni_se_config_packing(se, BITS_PER_BYTE, PACKING_BYTES_PW, true, true, true);
+	qcom_geni_i2c_conf(bus);
+	ret = zj_aw_read(bus, addr, 0, &id);
+	/* Only the DT-verified alternate, and only on an explicit NACK. */
+	if (ret == -ENXIO) {
+		dev_info(se->dev, "zj-haptic: 0x5a NACK; try stock 0x58\n");
+		addr = 0x58;
+		id = 0xff;
+		usleep_range(2000, 2500);
+		ret = zj_aw_read(bus, addr, 0, &id);
+	}
+	if (!ret && !id)
+		ret = zj_aw_read(bus, addr, 0x64, &ef);
+	free_irq(bus->irq, bus);
+	dev_info(se->dev, "zj-haptic: addr=%#x rc=%d id=%#x efrd9=%#x (ff if unread)\n",
+		 addr, ret, id, ef);
+	if (ret)
+		return ret;
+	if (id == 0x24)
+		return 0;
+	return !id && ef && !(ef & 0x40) ? 0 : -ENODEV;
+}
+#endif
 
 static int geni_i2c_xfer(struct i2c_adapter *adap,
 			 struct i2c_msg msgs[],

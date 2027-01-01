@@ -661,6 +661,24 @@ static void iommu_dma_init_options(struct iommu_dma_options *options,
 	}
 }
 
+static bool zj_wcn_pool(struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	u32 pool[2], geom[2], spec[3];
+
+	return IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) && np &&
+		of_device_is_compatible(np, "qcom,wcn6750") &&
+		of_machine_is_compatible("qcom,yupik") &&
+		!strcmp(dev_name(dev), "17a10040.qcom,wcn6750") &&
+		of_property_count_u32_elems(np, "iommus") == 3 &&
+		!of_property_read_u32_array(np, "iommus", spec, 3) &&
+		spec[1] == 0x1c00 && spec[2] == 1 &&
+		!of_property_read_u32_array(np, "qcom,iommu-dma-addr-pool", pool, 2) &&
+		!of_property_read_u32_array(np, "qcom,iommu-geometry", geom, 2) &&
+		pool[0] == 0xa0000000 && pool[1] == 0x10000000 &&
+		geom[0] == pool[0] && geom[1] == 0x10010000;
+}
+
 /**
  * iommu_dma_init_domain - Initialise a DMA mapping domain
  * @domain: IOMMU domain previously prepared by iommu_get_dma_cookie()
@@ -698,6 +716,17 @@ static int iommu_dma_init_domain(struct iommu_domain *domain, struct device *dev
 	/* ...then finally give it a kicking to make sure it fits */
 	base_pfn = max_t(unsigned long, base_pfn,
 			 domain->geometry.aperture_start >> order);
+	/* The extra 64 KiB in stock geometry is not part of the DMA pool.
+	 * Keep the hardware aperture intact; constrain only IOVA allocation.
+	 */
+	if (zj_wcn_pool(dev) && order <= 16 &&
+	    domain->geometry.aperture_start <= 0xa0000000ULL &&
+	    domain->geometry.aperture_end >= 0xafffffffULL &&
+	    (!dev->bus_dma_limit || dev->bus_dma_limit >= 0xafffffffULL)) {
+		base_pfn = 0xa0000000UL >> order;
+		dev->bus_dma_limit = 0xafffffffULL;
+		dev_info(dev, "zj-wlan: stock IOVA pool selected\n");
+	}
 
 	/* start_pfn is always nonzero for an already-initialised domain */
 	mutex_lock(&cookie->mutex);

@@ -297,9 +297,32 @@ static struct rpmsg_driver pmic_glink_rpmsg_driver = {
 static int pmic_glink_probe(struct platform_device *pdev)
 {
 	const unsigned long *match_data;
+	struct device_node *np = pdev->dev.of_node;
+	const char *channel, *model;
 	struct pdr_service *service;
 	struct pmic_glink *pg;
 	int ret;
+
+	/* Stock Yupik also describes a logs-only instance with the same
+	 * compatible. It must not replace the singleton PMIC router.
+	 */
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY)) {
+		struct device_node *router __free(device_node) =
+			of_find_node_by_path("/soc/qcom,pmic_glink");
+		struct device_node *bat __free(device_node) =
+			of_get_child_by_name(np, "qcom,battery_charger");
+
+		if (!router || np != router || !bat || !of_device_is_available(bat) ||
+		    !of_device_is_compatible(bat, "qcom,battery-charger") ||
+		    of_property_read_string(of_root, "model", &model) ||
+		    strcmp(model, "zijin based Qualcomm Technologies, Inc. SM7325") ||
+		    of_property_read_string(np, "qcom,pmic-glink-channel", &channel) ||
+		    strcmp(channel, "PMIC_RTR_ADSP_APPS") ||
+		    of_property_match_string(np, "qcom,subsys-name", "adsp") != 0 ||
+		    of_property_match_string(np, "qcom,protection-domain", "tms/servreg") != 0 ||
+		    of_property_match_string(np, "qcom,protection-domain", "msm/adsp/charger_pd") != 1)
+			return -ENODEV;
+	}
 
 	pg = devm_kzalloc(&pdev->dev, sizeof(*pg), GFP_KERNEL);
 	if (!pg)
@@ -318,6 +341,8 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	pg->client_mask = *match_data;
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY))
+		pg->client_mask = BIT(PMIC_GLINK_CLIENT_BATT);
 
 	pg->pdr = pdr_handle_alloc(pmic_glink_pdr_callback, pg);
 	if (IS_ERR(pg->pdr)) {
@@ -352,6 +377,8 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	mutex_lock(&__pmic_glink_lock);
 	__pmic_glink = pg;
 	mutex_unlock(&__pmic_glink_lock);
+	if (IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY))
+		dev_info(pg->dev, "zj-power: battery client only; waiting for ADSP router and charger_pd\n");
 
 	return 0;
 

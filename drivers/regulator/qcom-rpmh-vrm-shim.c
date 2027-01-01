@@ -26,6 +26,8 @@
 #include <linux/regulator/driver.h>
 #include <linux/regulator/machine.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/mutex.h>
 #include <soc/qcom/cmd-db.h>
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
@@ -35,6 +37,8 @@
 #define ZJ_UV_FALLBACK	900000
 
 struct zj_vrm_rail {
+	struct zj_arc *arc;
+	unsigned int arc_peer;
 	struct regulator_desc desc;
 	struct regulator_init_data init_data;
 	u32 uv;
@@ -238,6 +242,29 @@ static const struct regulator_ops zj_vrm_ops = {
 static const unsigned int se13_l2_uv[] = { 1620000, 1800000 };
 static const unsigned int se13_l7_uv[] = { 3000000, 3200000 };
 
+static bool zijin_touch_supply(struct device_node *node, const char *name)
+{
+	struct device_node *touch __free(device_node) =
+		of_find_node_by_path("/soc/spi@a94000/xiaomi_k9e_touch@0");
+	struct device_node *supply __free(device_node) = NULL;
+	const char *model, *prop;
+
+	if (!IS_ENABLED(CONFIG_ZIJIN_RESTART_ONLY) || !touch ||
+	    !of_device_is_available(touch) || !of_device_is_available(touch->parent) ||
+	    !of_device_is_compatible(touch, "xiaomi,k9e-spi") ||
+	    of_property_read_string(of_root, "model", &model) ||
+	    strcmp(model, "zijin based Qualcomm Technologies, Inc. SM7325"))
+		return false;
+	if (!strcmp(name, "pm8350c_l2"))
+		prop = "iovdd-supply";
+	else if (!strcmp(name, "pm8350c_l7"))
+		prop = "avdd-supply";
+	else
+		return false;
+	supply = of_parse_phandle(touch, prop, 0);
+	return supply == node;
+}
+
 static int se13_set_sel(struct regulator_dev *rdev, unsigned int sel)
 {
 	struct zj_vrm_rail *rail = zj_rdev_rail(rdev);
@@ -343,10 +370,12 @@ static void k9e_select_table(struct zj_vrm_rail *rail, struct device_node *node,
 	rail->desc.ops = &k9e_vrm_ops;
 }
 
+#include "zijin-arc.h"
+
 /* 为 node 注册一条固定轨（of_node=node），返回 0 成功 */
 static int zj_register_one_rail(struct platform_device *pdev,
 				struct device_node *node, u32 vrm_addr,
-				bool is_lvl, const char *res_name)
+				bool is_lvl, const char *res_name, struct zj_arc *arc)
 {
 	struct zj_vrm_rail *rail;
 	struct regulator_config config = {};
@@ -379,7 +408,8 @@ static int zj_register_one_rail(struct platform_device *pdev,
 	rail->desc.owner = THIS_MODULE;
 	rail->desc.ops = &zj_vrm_ops;
 	rail->desc.n_voltages = 1;
-	if (of_property_read_bool(node, "xiaomi,se13-review-supply")) {
+	if (of_property_read_bool(node, "xiaomi,se13-review-supply") ||
+	    zijin_touch_supply(node, name)) {
 		const unsigned int *table;
 
 		if (!vrm_addr || is_lvl || !res_name)
@@ -413,6 +443,8 @@ static int zj_register_one_rail(struct platform_device *pdev,
 	rail->is_lvl = is_lvl;
 	rail->res_name = res_name;	/* v172：诊断用 */
 	rail->dev = &pdev->dev;
+	if (arc)
+		zj_arc_attach(rail, node, arc);
 	if (rail->desc.ops == &zj_vrm_ops)
 		k9e_select_table(rail, node, uv, min_uv, max_uv);
 	dev_info(&pdev->dev, "zj-usb v59 rail %pOFn addr=0x%x\n",
@@ -480,7 +512,7 @@ static int zj_gdsc_probe(struct platform_device *pdev)
 {
 	extern void zj_slot_kv(unsigned long i, unsigned long v);
 	int ret = zj_register_one_rail(pdev, pdev->dev.of_node, 0, false,
-				       NULL);
+				       NULL, NULL);
 
 	/* zijin: 对照 gcc-msm8953 usb30_gdsc ALWAYS_ON 旁注修法——GDSC 真正固定常开。
 	 * 清 SW_COLLAPSE(bit0) 让域上电，清 HW_CONTROL(bit1) 禁止硬件在时钟门控后
@@ -610,6 +642,7 @@ static int zj_rails_probe(struct platform_device *pdev)
 	const char *res_name = NULL;
 	u32 vrm_addr = 0;
 	bool is_lvl = false;
+	struct zj_arc *arc;
 	int count = 0;
 
 	/* v174：邮箱跨热复位会残留，先把本轮要用的槽清零 */
@@ -623,13 +656,16 @@ static int zj_rails_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "zj-usb v59 cmdb %s -> 0x%x\n",
 			 res_name, vrm_addr);
 	}
+	arc = zj_arc_init(pdev, res_name, vrm_addr);
+	if (IS_ERR(arc))
+		return PTR_ERR(arc);
 	for_each_available_child_of_node(parent, child) {
 		int ret = zj_register_one_rail(pdev, child, vrm_addr, is_lvl,
-					       res_name);
+					       res_name, arc);
 
 		if (!ret)
 			count++;
-		else if (of_property_read_bool(child, "xiaomi,se13-review-supply")) {
+		else if (arc || of_property_read_bool(child, "xiaomi,se13-review-supply")) {
 			dev_err_probe(&pdev->dev, ret, "cannot register %pOF\n", child);
 			of_node_put(child);
 			return ret;
