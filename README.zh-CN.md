@@ -10,7 +10,9 @@
 
 > 非官方调试内核，不适合日用。测试环境是 [Miku UI Blooming_A2](https://sourceforge.net/projects/divarelease/files/zijin_Blooming_A2/)，使用 root ADB，SELinux 为 Permissive。不要在有敏感数据的主力机上测试。仅有内核不能替代配套系统和厂商分区。
 
-## v482 关注什么
+**v482 是怎么编号的？** Linux 6.12 首次成功进入 Android 用户态后，项目从 `v1` 重新编号，当前为 `v482`。截至 2027 年 1 月 2 日，项目历时整整两个月，算上进入用户态之前的早期版本，累计已有 800 多个实验版本。`6.12.52` 是 Linux 内核版本，`#47` 是这次编译的构建号。
+
+## v482 的变化
 
 **v482 debug #47** 去掉了不必要的 QRTR 延迟握手，新增只读的 `zijin_qrtr/wlfw_count`。手动启动一次 WPSS 后，计数从 0 变为 1，连续 7 次采样均为 1。虽然厂商查询工具没有输出，内核已登记 6 个远端服务，包括 WLAN 固件服务。**驱动尚未接管网卡**：原厂设备树上的 [ath11k](drivers/net/wireless/ath/ath11k/ahb.c) 只检查资源，WPSS 默认不自动启动。
 

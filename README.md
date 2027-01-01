@@ -10,6 +10,8 @@ An experimental Android 16 kernel for the Xiaomi Civi 1S (`zijin`, Snapdragon 77
 
 > Unofficial debug kernel. Not for daily use. The test setup runs [Miku UI Blooming_A2](https://sourceforge.net/projects/divarelease/files/zijin_Blooming_A2/) with root ADB and permissive SELinux. Keep sensitive data off the test device. A kernel alone does not replace the matching system and vendor partitions.
 
+**What does v482 mean?** We restarted the project numbering at `v1` once Linux 6.12 first reached Android userspace. `v482` is the current revision in that series. As of January 2, 2027, the project had been running for exactly two months, with over 800 experimental revisions including the earlier boot work. `6.12.52` is the Linux kernel version and `#47` is the build number.
+
 ## What changed in v482
 
 **v482 debug #47** removes an unnecessary delayed QRTR handshake and adds a read-only `zijin_qrtr/wlfw_count`. After one manual WPSS start, the count went from 0 to 1 and stayed at 1 for seven samples. The kernel registered six remote services, including WLAN firmware, despite an empty vendor lookup result. **The Wi-Fi driver is not attached.** On the stock device tree [ath11k](drivers/net/wireless/ath/ath11k/ahb.c) only checks resources. WPSS does not start automatically.
